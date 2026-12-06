@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Visual Novel Engine V4
 // @namespace    http://tampermonkey.net/
-// @version      4.0
+// @version      4.1
 // @description  Crack용 비주얼 노벨 UI의 로컬 확장 기반 버전입니다. 보호 카트리지(VNC2)와 압축 카트리지를 읽습니다. 원래 엔진과 같이 켜지 마세요.
 // @author       agetion(c3ak), local modifications
 // @match        *://crack.wrtn.ai/*
@@ -57,7 +57,7 @@
         // [신규] 볼륨 즉시 업데이트 함수
         updateVolume() {
             if (this.currentAudio && !this.currentAudio.paused) {
-                this.currentAudio.volume = SettingsManager.settings.globalVolume;
+                this.currentAudio.volume = (SettingsManager.settings.globalVolume * CartridgeMusicGain.value());
             }
         },
 
@@ -100,7 +100,7 @@
             if (playPromise !== undefined) {
                 playPromise.then(() => {
                     if (this.startingAudio === newAudio) this.startingAudio = null;
-                    this.fadeIn(newAudio, SettingsManager.settings.globalVolume);
+                    this.fadeIn(newAudio, (SettingsManager.settings.globalVolume * CartridgeMusicGain.value()));
                     this.currentAudio = newAudio;
                 }).catch(error => {
                     if (this.startingAudio === newAudio) this.startingAudio = null;
@@ -136,7 +136,7 @@
         fadeIn(audio, targetVol) {
             let vol = 0;
             const timer = setInterval(() => {
-                const maxVol = SettingsManager.settings.globalVolume;
+                const maxVol = (SettingsManager.settings.globalVolume * CartridgeMusicGain.value());
                 if (!audio || audio.paused) { clearInterval(timer); return; }
                 vol += 0.05;
                 if (vol >= maxVol) {
@@ -239,7 +239,12 @@ window.VNCartridge = (function () {
     var session = runtime.session || { id: null };
     // VN 이 켜져 있는지. 켜고 끌 때마다 엔진이 알린다 (3.37.0)
     var vn = runtime.vn || { active: false, opening: false };
-    var listeners = { shared: [], event: [], status: [], ai: [], home: [], hotspot: [], script: [], session: [], vn: [] };
+    // 화면 효과 (확장 4.0.7). effects: 지금 깔린 효과 목록. effect: 효과 모듈로 열린 화면이면 그 효과 { name, level, data, vars, ... }
+    var effects = runtime.effects || [];
+    var effect = runtime.effect || null;
+    var listeners = { shared: [], event: [], status: [], ai: [], home: [], hotspot: [], script: [], session: [], vn: [], reply: [], effects: [], effect: [], view: [] };
+    // 감상 모드 (확장 4.0.12): 엔진이 대사창 같은 UI 를 숨기고 그림만 보이는 중인지
+    var viewMode = false;
     var pending = {};
     var scripts = {};
     var sequence = 0;
@@ -311,6 +316,37 @@ window.VNCartridge = (function () {
                 resolveScript({ ok: ended.state === 'finished', state: ended.state, reason: ended.reason });
             }
             fire('script', ended);
+        } else if (message.type === 'file:saved' || message.type === 'file:opened') {
+            var settleFile = pending[message.requestId];
+            if (settleFile) {
+                delete pending[message.requestId];
+                settleFile({ ok: message.ok === true, reason: message.reason || '', name: message.name || '', text: typeof message.text === 'string' ? message.text : '' });
+            }
+        } else if (message.type === 'reply:arrived') {
+            // AI 응답이 왔다 (확장 4.0.7). { messages, text, lines: [{ scope, text, speaker }], status }
+            fire('reply', message.reply || {});
+        } else if (message.type === 'view:mode') {
+            // 감상 모드가 켜지거나 꺼졌다 (확장 4.0.12). 방 화면 같은 모듈은 자기 UI 를 같이 숨길 수 있다
+            viewMode = message.on === true;
+            fire('view', { on: viewMode });
+        } else if (message.type === 'effects:changed') {
+            effects = message.effects || [];
+            fire('effects', effects);
+        } else if (message.type === 'effect:update') {
+            effect = message.effect || effect;
+            fire('effect', effect);
+        } else if (message.type === 'effect:result') {
+            var settleEffect = pending[message.requestId];
+            if (settleEffect) {
+                delete pending[message.requestId];
+                settleEffect({ ok: message.ok === true, reason: message.reason || '', removed: message.removed || 0 });
+            }
+        } else if (message.type === 'image:variants-set') {
+            var settleVariants = pending[message.requestId];
+            if (settleVariants) {
+                delete pending[message.requestId];
+                settleVariants({ ok: message.ok === true, reason: message.reason || '', set: message.set || 0, cleared: message.cleared || 0, rejected: message.rejected || [] });
+            }
         } else if (message.type === 'choice:chosen') {
             var settleChoice = pending[message.requestId];
             if (settleChoice) {
@@ -337,9 +373,10 @@ window.VNCartridge = (function () {
         get vn() { return vn; },
         // 크랙에 대화를 보낸다. 플레이어가 대화 입력으로 보낸 것과 같고, tellAi 로 넣어 둔 알림도 함께 붙는다 (3.37.0).
         // { ok, reason }. reason: inactive(VN 꺼짐) · empty · too-long · busy(다른 글을 보내는 중) · failed(입력창·전송 버튼을 못 찾음)
-        sendChat: function (message) {
+        sendChat: function (message, options) {
+            var raw = !!(options && options.raw === true);
             return new Promise(function (resolve) {
-                var id = send('chat:send', { text: String(message === undefined || message === null ? '' : message) });
+                var id = send('chat:send', { text: String(message === undefined || message === null ? '' : message), raw: raw });
                 pending[id] = resolve;
             });
         },
@@ -394,6 +431,25 @@ window.VNCartridge = (function () {
         // 넣어 둔 알림을 이름으로 걷어낸다. 같은 카트리지 안이면 다른 모듈이 넣은 것도 걷는다.
         withdrawAi: function (id) { send('ai-context:withdraw', { id: String(id) }); },
         close: function () { send('view:close', {}); },
+        // VN 을 끈다 (확장 4.0.10). 'VN 종료' 버튼과 같다. 크랙 채팅 화면으로 돌아간다.
+        exitVN: function () { send('vn:exit', {}); },
+        // 글을 파일로 내려받게 한다 (확장 4.0.11). 이름은 .json·.txt 로 끝나게 고친다 → { ok, reason, name }
+        saveFile: function (name, text) {
+            return new Promise(function (resolve) {
+                var id = send('file:save', { name: String(name || ''), text: String(text === undefined || text === null ? '' : text) });
+                pending[id] = resolve;
+            });
+        },
+        // 파일 고르는 창을 띄워 글로 읽는다 (확장 4.0.11). 버튼을 누른 바로 그 순간에 불러야 한다.
+        // → { ok, reason, name, text }. reason: cancel(고르지 않음) · too-large(10MB 넘음) · read · blocked
+        openFile: function (options) {
+            return new Promise(function (resolve) {
+                var id = send('file:open', { accept: options && options.accept ? String(options.accept) : '.json' });
+                pending[id] = resolve;
+            });
+        },
+        // 이 카트리지가 트는 음악(BGM)의 음량 0~1 (확장 4.0.11). 엔진 음량에 곱하고, 이야기마다 기억한다.
+        setMusicVolume: function (value) { send('music:volume', { value: Number(value) }); },
         // 엔진만 할 수 있는 일을 부탁한다. 모두 이 카트리지의 모듈과 그림에만 작동한다.
         // 그 화면 모듈을 연다. 메뉴에서 숨겨 둔 화면도 열린다.
         // options.fullscreen: 창 머리줄 없이 화면 전체에 띄운다 (3.39.0). 닫기는 모듈의 close() 나 Esc
@@ -401,6 +457,40 @@ window.VNCartridge = (function () {
         // 그림 창을 띄운다. 핫스팟 image 와 같은 창이고, 이름은 ![이름] 으로 부르는 그림 이름이다.
         showImage: function (name, label) {
             send('image:show', { name: String(name || ''), label: label === undefined || label === null ? '' : String(label) });
+        },
+        // 화면 효과 (확장 4.0.7). 어떤 글자에 어떤 효과를 줄지는 카트리지가 정하고, 엔진은 화면 층에 자리를 깔아 준다.
+        // set(이름, { level: 'back' 또는 'front', module, data, vars, duration, persist }) → { ok, reason }
+        //   module 이 없으면 빈 자리(div.vn-fx[data-vn-fx=이름])를 깔고 스킨 CSS 가 꾸민다. module 이 있으면 그 화면을 투명 액자로 깐다.
+        //   vars 는 CSS 변수(--fx-키)로, duration(ms) 을 주면 그 뒤 저절로 걷는다. 오래 가는 효과는 이야기(채팅)마다 기억한다.
+        // clear(이름) 은 그것만, clear() 는 모두 걷는다. list 는 지금 깔린 효과. on('effects', fn) 으로 바뀔 때마다 받는다.
+        effects: {
+            get list() { return effects; },
+            set: function (name, options) {
+                return new Promise(function (resolve) {
+                    var id = send('effect:set', { name: String(name || ''), options: options || {} });
+                    pending[id] = resolve;
+                });
+            },
+            clear: function (name) {
+                return new Promise(function (resolve) {
+                    var id = send('effect:clear', { name: name === undefined || name === null ? '' : String(name) });
+                    pending[id] = resolve;
+                });
+            }
+        },
+        // 효과 모듈로 열린 화면이면 그 효과 { name, level, data, vars, ... }. 같은 이름으로 다시 set 하면 on('effect', fn) 으로 새 값이 온다
+        get effect() { return effect; },
+        // 감상 모드인지 (확장 4.0.12). 바뀌면 on('view', fn) 으로 { on } 이 온다
+        get viewMode() { return viewMode; },
+        // 그림 바리에이션 (확장 4.0.6). { 이름: [그림 이름, …] } 를 주면 AI 가 ![이름] 을 쓸 때마다 목록에서 무작위로 하나를 보인다.
+        // 묶음 { by: 'date', seed: 't-sa', groups: [[…], […]] } 를 주면 이 응답 상태창의 그 칸 값과 seed 로 묶음 하나를 골라 그 안에서 보인다 (4.0.8).
+        // null 이나 빈 목록은 그 이름을 원래 짝으로 되돌린다. { replace: true } 면 표를 비우고 새로 쓴다. 이야기(채팅)마다 기억한다.
+        // → { ok, reason, set, cleared, rejected }. rejected: 카트리지에 없는 그림 이름
+        setImageVariants: function (images, options) {
+            return new Promise(function (resolve) {
+                var id = send('image:variants', { images: images || {}, replace: Boolean(options && options.replace === true) });
+                pending[id] = resolve;
+            });
         },
         // 음악을 튼다. 카트리지 안의 소리 파일 경로(assets/audio/…)나 주소. { loop: false } 면 한 번만.
         playMusic: function (source, options) {
@@ -589,6 +679,7 @@ window.VNCartridge = (function () {
                 if (this.crc32(data) !== expectedCrc) throw new Error(`ZIP 항목 검증에 실패했습니다: ${path}`);
                 if (files.has(path)) throw new Error(`중복된 카트리지 파일입니다: ${path}`);
                 files.set(path, data);
+                await CartridgeLoading.unpacked(files.size, entryCount, dataEnd, bytes.byteLength);
             }
             return files;
         },
@@ -799,6 +890,7 @@ window.VNCartridge = (function () {
                 if (data.length !== entry.s) throw new Error(`보호 카트리지 항목 크기가 맞지 않습니다: ${path}`);
                 if (files.has(path)) throw new Error(`중복된 카트리지 파일입니다: ${path}`);
                 files.set(path, data);
+                await CartridgeLoading.unpacked(files.size, index.entries.length, end, bytes.length);
             }
             return files;
         },
@@ -1278,6 +1370,84 @@ window.VNCartridge = (function () {
         }
     };
 
+    // 그림 바리에이션 표 (확장 4.0.6). VNCartridge.setImageVariants 로 「이 이름은 이 그림들 중 하나」 를 정한다.
+    // 엔진은 그 이름이 나올 때마다 목록에서 하나를 고를 뿐이다 (같은 응답은 다시 그려도 같은 그림). 무엇을 언제 묶을지는 카트리지 코드가 정한다.
+    // 이야기(채팅)마다 기억해서, 불러오자마자 다시 그리는 응답에도 그대로 쓴다.
+    const CartridgeImageVariantStore = {
+        storagePrefix: 'vnEngineImageVariants',
+        cache: null,
+
+        getKey(cartridgeId) {
+            return `${this.storagePrefix}:${getCurrentTargetId()?.id || 'manual'}:${cartridgeId}`;
+        },
+
+        load(cartridgeId) {
+            const key = this.getKey(cartridgeId);
+            if (this.cache && this.cache.key === key) return this.cache.data;
+            let data = {};
+            try {
+                const parsed = JSON.parse(localStorage.getItem(key) || '{}');
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed;
+            } catch (error) {
+                data = {};
+            }
+            this.cache = { key, data };
+            return data;
+        },
+
+        save(cartridgeId, data) {
+            const key = this.getKey(cartridgeId);
+            const serialized = JSON.stringify(data);
+            if (serialized.length > 250000) throw new Error('too-large');
+            if (serialized === '{}') localStorage.removeItem(key);
+            else localStorage.setItem(key, serialized);
+            this.cache = { key, data };
+        }
+    };
+
+    // 인물마다 최근에 응답(대본)으로 보인 그림 이름 (확장 4.0.13). AI 가 쓴 이름 그대로, 인물마다 12개까지.
+    // 채팅방마다 기억해서 다음 응답·다시 불러오기에서도 「바로 앞 장면」 을 안다. 바리에이션 표의 after 규칙이 쓴다.
+    const CartridgeImageHistory = {
+        storagePrefix: 'vnEngineImageHistory',
+        cache: null,
+
+        getKey() {
+            const cartridgeId = typeof CartridgeRuntime !== 'undefined' ? CartridgeRuntime.activeCartridge?.manifest?.id : null;
+            if (!cartridgeId) return null;
+            const scope = (typeof getCurrentSessionId === 'function' && getCurrentSessionId()) || getCurrentTargetId()?.id || 'manual';
+            return `${this.storagePrefix}:${scope}:${cartridgeId}`;
+        },
+
+        load() {
+            const key = this.getKey();
+            if (!key) return {};
+            if (this.cache && this.cache.key === key) return this.cache.data;
+            let data = {};
+            try {
+                const parsed = JSON.parse(localStorage.getItem(key) || '{}');
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed;
+            } catch (error) {
+                data = {};
+            }
+            this.cache = { key, data };
+            return data;
+        },
+
+        recent(characterId) {
+            const list = this.load()[characterId];
+            return Array.isArray(list) ? list : [];
+        },
+
+        push(characterId, name) {
+            const key = this.getKey();
+            if (!key || !characterId || !name) return;
+            const data = this.load();
+            data[characterId] = this.recent(characterId).concat(String(name)).slice(-12);
+            try { localStorage.setItem(key, JSON.stringify(data)); } catch (error) { /* 기억 못 해도 이번 응답 안에서는 쓴다 */ }
+            this.cache = { key, data };
+        }
+    };
+
     const CartridgeModuleStateStore = {
         storagePrefix: 'vnEngineModuleState',
 
@@ -1554,6 +1724,8 @@ window.VNCartridge = (function () {
                 console.warn(`VN Engine: 스킨에서 범위를 벗어난 선택자를 건너뜁니다 — ${selector}`);
                 return '';
             }
+            // & 로 시작하면 루트 자체에 붙인다. 예: &[data-vn-effects~="rain"] #vn-character-container (확장 4.0.7)
+            if (selector.startsWith('&')) return SKIN_ROOTS.map(root => `${root}${selector.slice(1)}`).join(', ');
             return SKIN_ROOTS.map(root => `${root} ${selector}`).join(', ');
         },
 
@@ -1694,6 +1866,8 @@ window.VNCartridge = (function () {
                 .map(([moduleId]) => moduleId);
             try { ServiceHost.start(); }
             catch (error) { console.error('VN Engine: 상시 모듈 시작 실패', error); }
+            try { ScreenEffects.restore(); }
+            catch (error) { console.error('VN Engine: 화면 효과 복원 실패', error); }
             window.dispatchEvent(new CustomEvent('vn-engine:cartridge-activated', {
                 detail: { cartridgeId: cartridge.manifest.id, enabledModules }
             }));
@@ -1709,6 +1883,8 @@ window.VNCartridge = (function () {
             SkinManager.clear();
             try { ServiceHost.stop(); }
             catch (error) { console.error('VN Engine: 상시 모듈 정리 실패', error); }
+            try { ScreenEffects.reset(); }
+            catch (error) { console.error('VN Engine: 화면 효과 정리 실패', error); }
             this.releaseObjectUrls();
             this.imageAssets = new Map();
             this.declaredImages = new Map();
@@ -2027,7 +2203,159 @@ window.VNCartridge = (function () {
         },
 
         // ![이름] 의 이름을 카트리지 이미지 파일 이름과 대조합니다. 없으면 null.
+        // 카트리지가 그 이름에 바리에이션 목록을 정해 두었으면 목록에서 하나를 고른다 (확장 4.0.6).
         resolveImageAsset(name) {
+            const key = this.normalizeAssetName(name);
+            if (!key) return null;
+            // 앞 그림에 따라 다른 이름으로 바꿔 읽는다 (after 규칙, 확장 4.0.13). 바꾼 이름도 아래 바리에이션을 그대로 탄다.
+            const target = this.followAfter(key) || key;
+            const choices = this.variantChoicesFor(target);
+            let asset = null;
+            if (choices.length) asset = this.resolveBaseImageAsset(choices[this.pickVariantIndex(target, choices.length)]);
+            if (!asset) asset = this.resolveBaseImageAsset(target) || (target !== key ? this.resolveBaseImageAsset(key) : null);
+            // 대본(응답)으로 그린 인물 그림이면 AI 가 쓴 이름을 그 인물의 최근 그림으로 적어 둔다 (after 규칙이 본다)
+            if (asset && this.variantRoll && asset.kind === 'character' && asset.characterId) CartridgeImageHistory.push(asset.characterId, key);
+            return asset;
+        },
+
+        // after 규칙: 같은 인물이 최근에 보인 그림 이름을 새것부터 보며, 처음 맞는(match 로 시작하는) 규칙의 use 이름으로 바꾼다.
+        // 예) l31nd → 앞에 l27… 이 나왔으면 l31nd_ontop. 맞는 것이 없으면 null (원래 이름 그대로).
+        followAfter(key) {
+            const entry = this.imageVariantsFor(key);
+            if (!entry || Array.isArray(entry) || !Array.isArray(entry.after) || entry.after.length === 0) return null;
+            const characterId = this.resolveBaseImageAsset(key)?.characterId;
+            if (!characterId) return null;
+            const recent = CartridgeImageHistory.recent(characterId);
+            for (let i = recent.length - 1; i >= 0; i--) {
+                const rule = entry.after.find(item => item.match.some(prefix => recent[i].startsWith(prefix)));
+                if (rule) return rule.use;
+            }
+            return null;
+        },
+
+        // 응답을 대본으로 바꾸는 동안에는 「응답 글 + 이름 + 그 응답에서 몇 번째로 나왔는지」 로 고른다.
+        // 같은 응답을 다시 그려도(불러오기·이어하기) 같은 그림이 나오고, 한 응답에 같은 이름이 여러 번 나오면 나올 때마다 따로 고른다.
+        // 대본 밖(그림 창 등)에서는 그냥 무작위.
+        // 이 응답의 상태창 값도 함께 둔다. 묶음 바리에이션(by: 'date' 등)은 이 값으로 고른다 (확장 4.0.8).
+        beginVariantRoll(text) {
+            let environment = null;
+            try { environment = ReplyAnnouncer.describe(text).status?.environment || null; }
+            catch (error) { environment = null; }
+            this.variantRoll = { seed: String(text || ''), counts: Object.create(null), environment };
+        },
+
+        endVariantRoll() {
+            this.variantRoll = null;
+        },
+
+        pickVariantIndex(key, length) {
+            const roll = this.variantRoll;
+            if (!roll) return Math.floor(Math.random() * length);
+            const nth = roll.counts[key] = (roll.counts[key] || 0) + 1;
+            return this.hashText(`${roll.seed}|${key}|${nth}`) % length;
+        },
+
+        hashText(source) {
+            let hash = 2166136261;
+            for (let i = 0; i < source.length; i++) {
+                hash ^= source.charCodeAt(i);
+                hash = Math.imul(hash, 16777619) >>> 0;
+            }
+            return hash;
+        },
+
+        // 그 이름에 정해 둔 바리에이션: 그림 이름 배열, 또는 묶음 { by, seed, groups } (4.0.8). 없으면 null.
+        imageVariantsFor(key) {
+            const cartridgeId = this.activeCartridge?.manifest?.id;
+            if (!cartridgeId) return null;
+            return CartridgeImageVariantStore.load(cartridgeId)[key] || null;
+        },
+
+        // 이번에 고를 수 있는 그림 이름들. 묶음이면 상태창 칸(by) 값과 seed 로 묶음 하나를 고른다 (확장 4.0.8).
+        //   칸 값은 이 응답의 상태창, 없으면 지금 화면의 상태창. 같은 값·같은 seed 면 언제나 같은 묶음이다.
+        //   그래서 by: 'date' 면 같은 날짜엔 같은 묶음, 날짜가 바뀌면 다시 고른 묶음. 값이 없으면 첫 묶음.
+        variantChoicesFor(key) {
+            const entry = this.imageVariantsFor(key);
+            if (Array.isArray(entry)) return entry;
+            if (!entry || !Array.isArray(entry.groups) || entry.groups.length === 0) return [];
+            const fromReply = this.variantRoll?.environment?.[entry.by];
+            const current = typeof StatusInfoManager !== 'undefined' ? StatusInfoManager.data?.environment?.[entry.by] : null;
+            const value = [fromReply, current].find(item => item && item !== '—') || '';
+            const index = value ? this.hashText(`${value}|${entry.seed || key}`) % entry.groups.length : 0;
+            return Array.isArray(entry.groups[index]) ? entry.groups[index] : [];
+        },
+
+        // 바리에이션 표를 고친다. images: { 이름: [그림 이름, …] | { by, seed, groups: [[그림 이름, …], …] } | null }
+        //   배열: 나올 때마다 그중 하나. 묶음: 상태창 칸 by(date·weekday·time·dayPeriod·weather·location) 값과 seed 로 묶음을 고르고, 그 안에서 하나 (4.0.8).
+        //   seed 가 같은 이름들은 같은 묶음 번호를 고른다 (한 인물의 모든 표정이 같은 옷).
+        //   빈 목록이나 null 은 그 이름을 원래(manifest) 짝으로 되돌린다. replace 가 true 면 표를 비우고 새로 쓴다.
+        //   목록의 그림은 manifest assets.images 나 패키지에 있는 그림 이름이어야 하며, 없는 이름은 rejected 로 돌려준다.
+        setImageVariants(images, replace) {
+            const cartridgeId = this.activeCartridge?.manifest?.id;
+            if (!cartridgeId) return { ok: false, reason: 'cartridge', set: 0, cleared: 0, rejected: [] };
+            if (!CartridgeFormat.isPlainObject(images)) return { ok: false, reason: 'invalid', set: 0, cleared: 0, rejected: [] };
+            const known = itemKey => this.declaredImages.has(itemKey) || this.imageAssets.has(itemKey);
+            const data = replace ? {} : { ...CartridgeImageVariantStore.load(cartridgeId) };
+            const rejected = [];
+            let set = 0;
+            let cleared = 0;
+            Object.entries(images).forEach(([rawName, list]) => {
+                const key = this.normalizeAssetName(rawName);
+                if (!key) return;
+                if (list === null || (Array.isArray(list) && list.length === 0)) {
+                    if (Object.prototype.hasOwnProperty.call(data, key)) cleared += 1;
+                    delete data[key];
+                    return;
+                }
+                const clean = items => {
+                    const names = [];
+                    items.forEach(item => {
+                        const itemKey = this.normalizeAssetName(item);
+                        if (itemKey && known(itemKey)) { if (!names.includes(itemKey)) names.push(itemKey); }
+                        else rejected.push(String(item));
+                    });
+                    return names.slice(0, 64);
+                };
+                if (CartridgeFormat.isPlainObject(list) && (Array.isArray(list.groups) || Array.isArray(list.after))) {
+                    const entry = {};
+                    if (Array.isArray(list.groups)) {
+                        const by = String(list.by || 'date');
+                        if (!['date', 'weekday', 'time', 'dayPeriod', 'weather', 'location'].includes(by)) { rejected.push(String(rawName)); return; }
+                        const groups = list.groups.slice(0, 16).map(group => clean(Array.isArray(group) ? group : [group]));
+                        if (groups.some(group => group.length)) Object.assign(entry, { by, seed: String(list.seed || key).slice(0, 64), groups });
+                    }
+                    // after: [{ match: [이름 앞부분, …], use: 바꿔 읽을 그림 이름 }, …] (확장 4.0.13)
+                    if (Array.isArray(list.after)) {
+                        const after = list.after.slice(0, 16).map(rule => {
+                            const use = this.normalizeAssetName(rule && rule.use);
+                            const match = (Array.isArray(rule && rule.match) ? rule.match : []).map(item => this.normalizeAssetName(item)).filter(Boolean).slice(0, 32);
+                            if (!use || match.length === 0) return null;
+                            if (!known(use)) { rejected.push(String(rule.use)); return null; }
+                            return { match, use };
+                        }).filter(Boolean);
+                        if (after.length) entry.after = after;
+                    }
+                    if (!entry.groups && !entry.after) return;
+                    data[key] = entry;
+                    set += 1;
+                    return;
+                }
+                if (!Array.isArray(list)) { rejected.push(String(rawName)); return; }
+                const names = clean(list);
+                if (!names.length) return;
+                data[key] = names;
+                set += 1;
+            });
+            try {
+                CartridgeImageVariantStore.save(cartridgeId, data);
+            } catch (error) {
+                return { ok: false, reason: 'too-large', set: 0, cleared: 0, rejected: rejected.slice(0, 50) };
+            }
+            return { ok: true, reason: '', set, cleared, rejected: rejected.slice(0, 50) };
+        },
+
+        // 바리에이션을 보지 않고 이름 그대로 찾는다.
+        resolveBaseImageAsset(name) {
             const key = this.normalizeAssetName(name);
             if (!key) return null;
 
@@ -2232,6 +2560,10 @@ window.VNCartridge = (function () {
             };
             // 방 화면 모듈은 들어오는 순간에 만들어지므로 처음에는 조작할 수 있는 상태다
             if (moduleDefinition.id && moduleDefinition.id === this.home?.module) runtime.home = { active: true };
+            runtime.academyBattleBridge = AcademyBattleBridge.context();
+            // 화면 효과 (확장 4.0.7): 지금 깔린 효과 목록, 효과 모듈로 여는 화면이면 그 효과
+            runtime.effects = ScreenEffects.list();
+            if (moduleDefinition.effect) runtime.effect = moduleDefinition.effect;
             runtime.session = this.currentSession();
             runtime.vn = { active: typeof isEngineActive !== 'undefined' ? isEngineActive === true : false, opening: false };
             return runtime;
@@ -2310,6 +2642,7 @@ window.VNCartridge = (function () {
             const binding = this.frameBindings.get(event.source);
             const message = event.data;
             if (!binding || !message || message.source !== 'vn-cartridge') return;
+            if (AcademyBattleBridge.handle(binding, message)) return;
 
             if (message.type === 'module-state:replace') {
                 try {
@@ -2407,6 +2740,23 @@ window.VNCartridge = (function () {
                 return;
             }
 
+            // 파일 저장·열기, 음악 음량 (확장 4.0.11). 지금 켜진 카트리지의 모듈만 부탁할 수 있다.
+            if (message.type === 'file:save' || message.type === 'file:open' || message.type === 'music:volume') {
+                const own = binding.cartridgeId === this.activeCartridge?.manifest?.id;
+                const reply = (type, result) => event.source?.postMessage({ source: 'vn-engine', type, requestId: message.requestId || null, ...result }, '*');
+                if (message.type === 'music:volume') { reply('music:volume-set', { ok: own && CartridgeMusicGain.set(message.value) }); return; }
+                if (message.type === 'file:save') { reply('file:saved', own ? CartridgeFiles.save(message.name, message.text) : { ok: false, reason: 'cartridge', name: '' }); return; }
+                if (!own) { reply('file:opened', { ok: false, reason: 'cartridge', name: '', text: '' }); return; }
+                CartridgeFiles.open(message.accept).then(result => reply('file:opened', result));
+                return;
+            }
+
+            // 카트리지가 VN 을 끄라고 한다 (확장 4.0.10). 'VN 종료' 버튼을 누른 것과 같다. 지금 켜진 카트리지의 모듈만.
+            if (message.type === 'vn:exit') {
+                if (binding.cartridgeId === this.activeCartridge?.manifest?.id && typeof isEngineActive !== 'undefined' && isEngineActive) toggleVNEngine();
+                return;
+            }
+
             if (message.type === 'stage:close') {
                 StageOverlay.close();
                 return;
@@ -2458,7 +2808,7 @@ window.VNCartridge = (function () {
                 if (!body) { reply(false, 'empty'); return; }
                 if (body.length > 16000) { reply(false, 'too-long'); return; }
                 if (UIManager.isSendingMessage) { reply(false, 'busy'); return; }
-                Promise.resolve(UIManager.sendMessage({ fromPending: true, message: body, silent: true }))
+                Promise.resolve(UIManager.sendMessage({ fromPending: true, message: body, silent: true, academyBattleRaw: message.raw === true }))
                     .then(sent => reply(sent === true, sent === true ? '' : 'failed'), () => reply(false, 'failed'));
                 return;
             }
@@ -2476,6 +2826,25 @@ window.VNCartridge = (function () {
 
             if (message.type === 'view:close') {
                 ModuleOverlay.close();
+                return;
+            }
+
+            // 화면 효과를 깔거나 걷는다 (확장 4.0.7). 지금 켜진 카트리지의 모듈만 부탁할 수 있다. 이름이 빈 clear 는 모두.
+            if (message.type === 'effect:set' || message.type === 'effect:clear') {
+                let result;
+                if (binding.cartridgeId !== this.activeCartridge?.manifest?.id) result = { ok: false, reason: 'cartridge' };
+                else if (message.type === 'effect:set') result = ScreenEffects.set(message.name, message.options);
+                else result = ScreenEffects.clear(message.name);
+                event.source?.postMessage({ source: 'vn-engine', type: 'effect:result', requestId: message.requestId || null, ...result }, '*');
+                return;
+            }
+
+            // 그림 바리에이션 표를 바꾼다 (확장 4.0.6). 지금 켜진 카트리지의 모듈만 바꿀 수 있다.
+            if (message.type === 'image:variants') {
+                const result = binding.cartridgeId !== this.activeCartridge?.manifest?.id
+                    ? { ok: false, reason: 'cartridge', set: 0, cleared: 0, rejected: [] }
+                    : this.setImageVariants(message.images, message.replace === true);
+                event.source?.postMessage({ source: 'vn-engine', type: 'image:variants-set', requestId: message.requestId || null, ...result }, '*');
                 return;
             }
 
@@ -2686,6 +3055,7 @@ window.VNCartridge = (function () {
         open() {
             const moduleDefinition = CartridgeRuntime.getStageModule();
             if (!moduleDefinition) return false;
+            ViewMode.exit();
             if (this.isOpen()) this.close();
 
             const overlay = this.ensureElement();
@@ -2848,6 +3218,1048 @@ window.VNCartridge = (function () {
             this.moduleDefinition = null;
         }
     };
+
+/* VN Engine 4.0 전용 소스 확장. patch-engine.py가 엔진 IIFE 안에 삽입한다.
+ * 태그/승패 규칙은 카트리지 소유. 이 확장은 완료 응답/본문 재생 완료 전달, 전투 중 전송 보류,
+ * 검증된 OOC 한 줄 전송 및 전송 저널만 담당한다. 기본 4.0 API가 아니다.
+ */
+const AcademyBattleBridge = {
+    version:1, replies:new Map(), replyQueues:new Map(), waiting:new Map(), inFlight:new Set(),
+    session(){return String(getCurrentSessionId()||'unresolved');},
+    // 불러온 모듈 정의에는 id가 없다 (fromPackageManifest가 키로 옮긴다). getServiceModules처럼 키에서 붙인다.
+    coordinator(){const found=Object.entries(CartridgeRuntime.activeCartridge?.modules||{}).find(([,m])=>m.enabled!==false&&m.type==='service'&&m.config?.academyBattleBridge===1);return found?{id:found[0],...found[1]}:null;},
+    key(){return String(CartridgeRuntime.activeCartridge?.manifest?.id||'')+':'+this.session();},
+    state(){const m=this.coordinator();return m?CartridgeModuleStateStore.load(CartridgeRuntime.activeCartridge.manifest.id,m.id).sessions?.[this.session()]?.record||null:null;},
+    post(payload){
+        const coordinator=this.coordinator();if(!coordinator)return 0;let count=0;
+        for(const entry of CartridgeRuntime.activeFrames())if(entry.cartridgeId===CartridgeRuntime.activeCartridge.manifest.id&&entry.moduleId===coordinator.id){entry.frame.contentWindow.postMessage({source:'vn-engine',...payload},'*');count++;}
+        return count;
+    },
+    context(){return this.coordinator()?{version:1,replyPlaybackFinished:true,replyAdvanceFinished:true,sessionId:this.session(),reply:this.replies.get(this.key())||null,replies:this.replyQueues.get(this.key())||[]}:null;},
+    capture(text,messageId,sessionId){
+        if(!this.coordinator()||String(sessionId)!==this.session())return;
+        const old=(this.replyQueues.get(this.key())||[]).find(r=>r.messageId===String(messageId));
+        const reply={sessionId:this.session(),messageId:String(messageId),text:String(text||''),finished:old?.finished===true,advanced:old?.advanced===true,interrupted:old?.interrupted===true};
+        this.replies.set(this.key(),reply);this.waiting.set(this.key(),reply.messageId);
+        this.replyQueues.set(this.key(),(this.replyQueues.get(this.key())||[]).filter(item=>item.messageId!==reply.messageId).concat(reply).slice(-16));
+        for(const key of [...this.replies.keys()].slice(0,Math.max(0,this.replies.size-24))){this.replies.delete(key);this.replyQueues.delete(key);this.waiting.delete(key);}
+        this.post({type:'academy-battle:reply',reply});
+    },
+    belongs(playback){return playback&&playback.sessionId===this.session()&&playback.cartridgeId===CartridgeRuntime.activeCartridge?.manifest?.id;},
+    // 생성 완료와 VN 본문 재생 완료는 서로 다른 시점이다. pausedResponse도 같은 통로를 사용한다.
+    play(text){
+        const ids=(this.replyQueues.get(this.key())||[]).filter(reply=>reply.text.includes('[[MECHA_NEXT:')&&String(text).includes(reply.text)).map(reply=>reply.messageId);
+        StageManager.start(SceneDirector.weave(this.render(text)),{academyBattlePlayback:ids.length?{sessionId:this.session(),cartridgeId:CartridgeRuntime.activeCartridge?.manifest?.id,messageIds:ids}:null});
+    },
+    finished(playback){
+        if(!this.belongs(playback)||!isEngineActive||(typeof isPaused!=='undefined'&&isPaused))return;
+        for(const reply of this.replyQueues.get(this.key())||[])if(playback.messageIds.includes(reply.messageId)){reply.finished=true;reply.advanced=true;reply.interrupted=false;}
+        this.post({type:'academy-battle:reply-finished',completion:'user-advance',sessionId:this.session(),messageIds:playback.messageIds});
+    },
+    interrupted(playback){
+        if(!this.belongs(playback))return;
+        for(const reply of this.replyQueues.get(this.key())||[])if(playback.messageIds.includes(reply.messageId)&&!reply.finished)reply.interrupted=true;
+        this.post({type:'academy-battle:reply-interrupted',sessionId:this.session(),messageIds:playback.messageIds});
+    },
+    render(text){
+        if(!this.coordinator())return text;
+        let fenced=false;
+        return String(text||'').split('\n').filter(line=>{
+            if(/^\s*```/.test(line)){fenced=!fenced;return true;}
+            return fenced||!/^\[\[MECHA_NEXT:[^\]\r\n]+\]\]\r?$/.test(line);
+        }).join('\n');
+    },
+    intercept(){
+        if(!this.coordinator())return false;
+        if(this.waiting.has(this.key())){this.post({type:'academy-battle:hello',...this.context()});return true;}
+        const record=this.state();
+        if(!record||!['reserved','running','ready','sending','failed','uncertain'].includes(record.phase))return false;
+        if(record.phase==='reserved'&&this.coordinator().config?.startTrigger==='reply-finished'){this.post({type:'academy-battle:hello',...this.context()});return true;}
+        this.post({type:'academy-battle:next',sessionId:this.session(),battleId:record.id});
+        return true;
+    },
+    journalKey(){return 'vnAcademyBattleDelivery:1:'+this.key();},
+    journal(){try{return JSON.parse(localStorage.getItem(this.journalKey())||'{}');}catch(_){return {};}},
+    mark(id,value){
+        const data=this.journal();data[id]=value;
+        const settled=Object.keys(data).filter(key=>data[key].status==='sent');
+        for(const key of settled.slice(0,Math.max(0,settled.length-64)))delete data[key];
+        localStorage.setItem(this.journalKey(),JSON.stringify(data));
+    },
+    replyResult(id,ok,uncertain=false){this.post({type:'academy-battle:sent',sessionId:this.session(),battleId:id,ok,uncertain});},
+    handle(binding,message){
+        if(!String(message.type||'').startsWith('academy-battle:'))return false;
+        const m=this.coordinator();
+        if(!m||binding.moduleId!==m.id||binding.cartridgeId!==CartridgeRuntime.activeCartridge?.manifest?.id||String(message.sessionId)!==this.session())return true;
+        if(message.type==='academy-battle:hello'){this.post({type:'academy-battle:hello',...this.context()});return true;}
+        if(message.type==='academy-battle:ack'){if(this.waiting.get(this.key())===String(message.messageId))this.waiting.delete(this.key());return true;}
+        const record=this.state();
+        if(!record||record.id!==message.battleId)return true;
+        if(message.type==='academy-battle:probe'){
+            const previous=this.journal()[record.id];this.replyResult(record.id,previous?.status==='sent',previous?.status==='attempting');return true;
+        }
+        if(message.type==='academy-battle:reconcile'){
+            if(record.phase!=='uncertain'||message.confirmed!==true||!['sent','unsent'].includes(message.delivery)||this.inFlight.has(record.id))return true;
+            this.mark(record.id,{status:message.delivery==='sent'?'sent':'failed',text:record.text,at:Date.now()});
+            this.replyResult(record.id,message.delivery==='sent');return true;
+        }
+        if(message.type!=='academy-battle:send-result')return true;
+        const winnerLine=record.winner==='user'?'ooc: {user} 승':record.winner==='opponent'?'ooc: '+record.opponentName+' 승':null;
+        const expected=String(record.text||'');
+        // 승자 줄로 시작하는 한 줄만 보낸다. 그 뒤에 붙는 지시 문구는 카트리지 몫이다.
+        if(record.phase!=='sending'||!winnerLine||message.text!==expected||(expected!==winnerLine&&!expected.startsWith(winnerLine+'. '))||/[\r\n]/.test(expected))return true;
+        const previous=this.journal()[record.id];
+        if(previous?.status==='sent'){this.replyResult(record.id,true);return true;}
+        if(previous?.status==='attempting'){this.replyResult(record.id,false,true);return true;}
+        if(this.inFlight.has(record.id))return true;
+        const sessionId=this.session(),cartridgeId=binding.cartridgeId,journalKey=this.journalKey(),id=record.id;
+        this.inFlight.add(id);
+        (async()=>{
+            let attempted=false;
+            try{
+                if(!isEngineActive||AiActivityMonitor.generating||UIManager.isSendingMessage){this.replyResult(id,false);return;}
+                // 저장 실패 시 실제 전송을 시작하지 않는다. 승패는 이미 모듈 state에 저장되어 있다.
+                this.mark(id,{status:'attempting',text:expected,at:Date.now()});attempted=true;
+                if(ModuleOverlay.isOpen())ModuleOverlay.close({keepPending:true});
+                const ok=await UIManager.sendMessage({fromPending:true,message:expected,silent:true,academyBattleBypass:true,academyBattleRaw:true,academyBattleSession:sessionId,academyBattleCartridge:cartridgeId});
+                // 다른 방으로 바뀌었어도 원래 방의 저널만 갱신한다.
+                const data=JSON.parse(localStorage.getItem(journalKey)||'{}');data[id]={status:ok?'sent':'failed',text:expected,at:Date.now()};localStorage.setItem(journalKey,JSON.stringify(data));
+                if(this.session()===sessionId&&CartridgeRuntime.activeCartridge?.manifest?.id===cartridgeId)this.replyResult(id,ok===true);
+            }catch(error){
+                console.warn('VN Engine: 전투 결과 전송 상태를 확인하지 못했습니다.',error);
+                if(this.session()===sessionId&&CartridgeRuntime.activeCartridge?.manifest?.id===cartridgeId)this.replyResult(id,false,attempted);
+            }finally{this.inFlight.delete(id);}
+        })();
+        return true;
+    }
+};
+
+
+    // --- 화면 효과와 응답 알림 (확장 4.0.7) ---
+    // 엔진은 「응답이 왔다」 를 알리고(ReplyAnnouncer), 카트리지가 부탁하면 화면에 효과 자리를 만들어 줄 뿐이다(ScreenEffects).
+    // 어떤 글자에 어떤 효과를 줄지는 카트리지 코드가 정한다.
+
+    // AI 응답이 도착하면 열린 액자(상시 모듈 포함)에 본문을 줄마다 갈라 알린다.
+    // 줄 구분은 장면 조건(SceneDirector)과 같은 기준: dialogue · narration · status · hidden · image · break
+    const ReplyAnnouncer = {
+        DIALOGUE: /^"?\*\*(.*?)\*\*\s*[|｜]\s*(.*?)"?$/,
+
+        describe(text) {
+            const raw = String(text || '').replace(/\r/g, '');
+            const rows = raw.split('\n');
+            const kinds = SceneDirector.classifyLines(rows);
+            const lines = [];
+            const blocks = [];
+            let block = null;
+            rows.forEach((row, index) => {
+                const kind = kinds[index] || { scope: 'narration' };
+                if (kind.scope === 'blank') return;
+                if (kind.fence === 'open') { block = []; return; }
+                if (kind.fence === 'close') { if (block) blocks.push(block.join('\n')); block = null; return; }
+                const trimmed = row.trim();
+                if (kind.scope === 'status') {
+                    if (block) block.push(row);
+                    if (trimmed) lines.push({ scope: 'status', text: trimmed });
+                    return;
+                }
+                if (kind.scope === 'dialogue') {
+                    const match = trimmed.match(this.DIALOGUE);
+                    lines.push({ scope: 'dialogue', speaker: match ? match[1].trim() : '', text: match ? match[2].trim() : trimmed });
+                    return;
+                }
+                lines.push({ scope: kind.scope, text: trimmed });
+            });
+            if (block && block.length) blocks.push(block.join('\n'));
+            const last = blocks.length ? blocks[blocks.length - 1] : '';
+            const status = last ? StatusInfoManager.read(last) : null;
+            return { text: raw, lines, status: status ? { environment: status.environment, sections: status.sections, rawText: status.rawText } : null };
+        },
+
+        // messages: [{ id, content }] — 한 번에 도착한 AI 응답들
+        announce(messages, chatId) {
+            const cartridgeId = CartridgeRuntime.activeCartridge?.manifest?.id;
+            if (!cartridgeId || !Array.isArray(messages) || messages.length === 0) return 0;
+            try {
+                const parts = messages.map(message => ({ id: message.id || null, ...this.describe(message.content) }));
+                const lastStatus = [...parts].reverse().find(part => part.status)?.status || null;
+                return CartridgeRuntime.broadcast(cartridgeId, {
+                    type: 'reply:arrived',
+                    reply: {
+                        session: chatId || null,
+                        at: Date.now(),
+                        messages: parts,
+                        text: parts.map(part => part.text).join('\n\n'),
+                        lines: parts.flatMap(part => part.lines),
+                        status: lastStatus
+                    }
+                });
+            } catch (error) {
+                console.warn('VN Engine: 응답 도착을 모듈에 알리지 못했습니다.', error);
+                return 0;
+            }
+        }
+    };
+
+    // 카트리지가 부탁한 화면 효과. 효과 하나 = 화면 층(back/front)에 놓이는 자리 하나.
+    //   - 그냥 자리(div.vn-fx[data-vn-fx="이름"]): 카트리지 스킨 CSS 가 꾸민다 (빗줄기, 안개, 깜빡임 …)
+    //   - module 을 주면 그 화면 모듈을 투명 액자로 깐다: 캔버스로 직접 그리는 효과 (입자, 물보라 …)
+    //   - VN 화면 루트에는 data-vn-effects="이름 …" 가 붙어, 스킨에서 &[data-vn-effects~="이름"] 로 화면 전체를 바꿀 수 있다 (흔들림, 색조 …)
+    // 층: back = 배경 바로 위·인물 아래, front = 인물 위·화면 덮개와 대화창 아래. 효과는 누를 수 없다(pointer-events: none).
+    // duration(ms) 을 주면 그 뒤에 저절로 지운다 (한 번만 터지는 효과). 오래 가는 효과는 이야기(채팅)마다 기억했다가 다시 깐다.
+    const ScreenEffects = {
+        storagePrefix: 'vnEngineScreenEffects',
+        NAME: /^[a-z0-9][a-z0-9_-]{0,31}$/,
+        VAR_NAME: /^[a-z0-9][a-z0-9-]{0,31}$/,
+        VAR_VALUE: /^[#\w\s.,%()+\-\/]{0,64}$/,
+        LEVELS: { back: 1, front: 2 },
+        MAX_EFFECTS: 16,
+        MAX_DATA: 20000,
+        live: new Map(),
+
+        getKey(cartridgeId) {
+            return `${this.storagePrefix}:${getCurrentTargetId()?.id || 'manual'}:${cartridgeId}`;
+        },
+
+        loadSaved(cartridgeId) {
+            try {
+                const data = JSON.parse(localStorage.getItem(this.getKey(cartridgeId)) || '{}');
+                return data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+            } catch (error) {
+                return {};
+            }
+        },
+
+        writeSaved(cartridgeId, data) {
+            const key = this.getKey(cartridgeId);
+            try {
+                if (Object.keys(data).length === 0) localStorage.removeItem(key);
+                else localStorage.setItem(key, JSON.stringify(data));
+            } catch (error) {
+                console.warn('VN Engine: 화면 효과를 기억하지 못했습니다.', error);
+            }
+        },
+
+        container() {
+            return document.getElementById(DOM_IDS.CONTAINER);
+        },
+
+        // 층 자리. 없으면 만든다. back 은 배경 바로 뒤, front 는 인물 자리 바로 뒤에 둔다 (같은 z-index 에서는 뒤에 놓인 것이 위).
+        host(level) {
+            const container = this.container();
+            if (!container) return null;
+            const id = `vn-fx-${level}`;
+            let host = document.getElementById(id);
+            if (host && container.contains(host)) return host;
+            host = document.createElement('div');
+            host.id = id;
+            host.className = 'vn-fx-layer';
+            host.dataset.vnPart = `fx-${level}`;
+            host.setAttribute('aria-hidden', 'true');
+            host.style.cssText = `position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:${this.LEVELS[level]};`;
+            const anchor = document.getElementById(level === 'back' ? DOM_IDS.BACKGROUND : DOM_IDS.CHAR_CONTAINER);
+            if (anchor && anchor.parentElement === container) anchor.after(host);
+            else container.appendChild(host);
+            return host;
+        },
+
+        cleanVars(vars) {
+            const result = {};
+            if (!CartridgeFormat.isPlainObject(vars)) return result;
+            Object.entries(vars).slice(0, 16).forEach(([name, value]) => {
+                const key = String(name).toLowerCase();
+                if (!this.VAR_NAME.test(key)) return;
+                const text = typeof value === 'number' && Number.isFinite(value) ? String(value) : String(value ?? '');
+                if (!this.VAR_VALUE.test(text) || /url\s*\(|expression|javascript/i.test(text)) return;
+                result[key] = text;
+            });
+            return result;
+        },
+
+        // 부탁 내용을 고른다. 맞지 않으면 { error }.
+        normalize(name, options) {
+            const key = String(name || '').trim().toLowerCase();
+            if (!this.NAME.test(key)) return { error: 'name' };
+            const opts = CartridgeFormat.isPlainObject(options) ? options : {};
+            const level = opts.level === undefined ? 'back' : String(opts.level);
+            if (!this.LEVELS[level]) return { error: 'level' };
+            let module = null;
+            if (opts.module !== undefined && opts.module !== null && opts.module !== '') {
+                module = String(opts.module);
+                if (!CartridgeRuntime.getOpenableModule(module)) return { error: 'module' };
+            }
+            let data = null;
+            if (opts.data !== undefined) {
+                try {
+                    const serialized = JSON.stringify(opts.data);
+                    if (serialized && serialized.length > this.MAX_DATA) return { error: 'data-too-large' };
+                    data = serialized === undefined ? null : JSON.parse(serialized);
+                } catch (error) {
+                    return { error: 'data' };
+                }
+            }
+            const duration = Number(opts.duration);
+            const timed = Number.isFinite(duration) && duration > 0;
+            return {
+                effect: {
+                    name: key,
+                    level,
+                    module,
+                    data,
+                    vars: this.cleanVars(opts.vars),
+                    duration: timed ? Math.min(duration, 600000) : 0,
+                    persist: !timed && opts.persist !== false
+                }
+            };
+        },
+
+        set(name, options) {
+            const cartridgeId = CartridgeRuntime.activeCartridge?.manifest?.id;
+            if (!cartridgeId) return { ok: false, reason: 'cartridge' };
+            const { effect, error } = this.normalize(name, options);
+            if (error) return { ok: false, reason: error };
+            if (!this.live.has(effect.name) && this.live.size >= this.MAX_EFFECTS) return { ok: false, reason: 'too-many' };
+            this.place(effect);
+            const saved = this.loadSaved(cartridgeId);
+            if (effect.persist) saved[effect.name] = { level: effect.level, module: effect.module, data: effect.data, vars: effect.vars };
+            else delete saved[effect.name];
+            this.writeSaved(cartridgeId, saved);
+            this.announce();
+            return { ok: true, reason: '' };
+        },
+
+        // 화면에 놓는다. 같은 이름이 있으면 같은 모듈·같은 층일 때는 액자를 살려 두고 값만 바꾼다.
+        place(effect) {
+            const previous = this.live.get(effect.name);
+            if (previous?.timer) clearTimeout(previous.timer);
+            const reuse = previous && previous.element?.isConnected && previous.module === effect.module && previous.level === effect.level;
+            if (previous && !reuse) this.removeElement(previous);
+            const host = this.host(effect.level);
+            const entry = { ...effect, element: reuse ? previous.element : null, frame: reuse ? previous.frame : null, timer: null };
+            if (!entry.element && host) {
+                const element = document.createElement('div');
+                element.className = 'vn-fx';
+                element.dataset.vnFx = effect.name;
+                element.style.cssText = 'position:absolute;inset:0;pointer-events:none;';
+                host.appendChild(element);
+                entry.element = element;
+                if (effect.module) entry.frame = this.openFrame(element, effect);
+            }
+            if (entry.element) {
+                // 스킨에서 var(--fx-이름) 으로 읽는다. 루트에도 --vn-fx-효과-이름 으로 붙인다.
+                [...entry.element.style].filter(prop => prop.startsWith('--fx-')).forEach(prop => entry.element.style.removeProperty(prop));
+                Object.entries(effect.vars).forEach(([key, value]) => entry.element.style.setProperty(`--fx-${key}`, value));
+            }
+            if (reuse && entry.frame?.contentWindow) {
+                try { entry.frame.contentWindow.postMessage({ source: 'vn-engine', type: 'effect:update', effect: this.publicOf(entry) }, '*'); }
+                catch (error) { /* 액자가 닫히는 중 */ }
+            }
+            if (effect.duration > 0) entry.timer = setTimeout(() => this.clear(effect.name), effect.duration);
+            this.live.set(effect.name, entry);
+            this.syncContainer();
+        },
+
+        openFrame(element, effect) {
+            const definition = CartridgeRuntime.getOpenableModule(effect.module);
+            if (!definition) return null;
+            const frame = document.createElement('iframe');
+            frame.className = 'vn-fx-frame';
+            frame.title = `${effect.name} 효과`;
+            frame.setAttribute('sandbox', 'allow-scripts');
+            frame.setAttribute('tabindex', '-1');
+            frame.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;border:0;background:transparent;pointer-events:none;color-scheme:normal;';
+            try {
+                frame.srcdoc = CartridgeRuntime.createViewDocument({ ...definition, effect: this.publicOf(effect) });
+            } catch (error) {
+                console.error(`VN Engine: 효과 모듈을 열 수 없습니다 — ${effect.module}`, error);
+                return null;
+            }
+            element.appendChild(frame);
+            CartridgeRuntime.registerFrame(frame, definition);
+            return frame;
+        },
+
+        removeElement(entry) {
+            if (entry.timer) clearTimeout(entry.timer);
+            if (entry.frame) CartridgeRuntime.unregisterFrame(entry.frame);
+            entry.element?.remove();
+        },
+
+        clear(name) {
+            const cartridgeId = CartridgeRuntime.activeCartridge?.manifest?.id;
+            const saved = cartridgeId ? this.loadSaved(cartridgeId) : {};
+            let removed = 0;
+            if (name === undefined || name === null || name === '') {
+                this.live.forEach(entry => this.removeElement(entry));
+                removed = this.live.size;
+                this.live.clear();
+                Object.keys(saved).forEach(key => delete saved[key]);
+            } else {
+                const key = String(name).trim().toLowerCase();
+                const entry = this.live.get(key);
+                if (entry) { this.removeElement(entry); this.live.delete(key); removed = 1; }
+                delete saved[key];
+            }
+            if (cartridgeId) this.writeSaved(cartridgeId, saved);
+            this.syncContainer();
+            this.announce();
+            return { ok: true, reason: '', removed };
+        },
+
+        // 화면에서만 걷는다 (기억은 그대로). 카트리지를 내리거나 채팅방을 옮길 때.
+        reset() {
+            this.live.forEach(entry => this.removeElement(entry));
+            this.live.clear();
+            this.syncContainer();
+        },
+
+        // 기억해 둔 효과를 다시 깐다. 카트리지를 켤 때 · 채팅방을 옮길 때 · VN 화면을 새로 만들 때.
+        restore() {
+            this.reset();
+            const cartridgeId = CartridgeRuntime.activeCartridge?.manifest?.id;
+            if (!cartridgeId) return 0;
+            const saved = this.loadSaved(cartridgeId);
+            Object.entries(saved).slice(0, this.MAX_EFFECTS).forEach(([name, options]) => {
+                const { effect } = this.normalize(name, options);
+                if (effect) this.place(effect);
+            });
+            this.announce();
+            return this.live.size;
+        },
+
+        syncContainer() {
+            const container = this.container();
+            if (!container) return;
+            const names = [...this.live.keys()];
+            if (names.length) container.dataset.vnEffects = names.join(' ');
+            else delete container.dataset.vnEffects;
+            [...container.style].filter(prop => prop.startsWith('--vn-fx-')).forEach(prop => container.style.removeProperty(prop));
+            this.live.forEach(entry => Object.entries(entry.vars).forEach(([key, value]) => container.style.setProperty(`--vn-fx-${entry.name}-${key}`, value)));
+        },
+
+        publicOf(effect) {
+            return { name: effect.name, level: effect.level, module: effect.module, data: effect.data, vars: { ...effect.vars }, duration: effect.duration, persist: effect.persist };
+        },
+
+        list() {
+            return [...this.live.values()].map(entry => this.publicOf(entry));
+        },
+
+        announce() {
+            const cartridgeId = CartridgeRuntime.activeCartridge?.manifest?.id;
+            if (!cartridgeId) return 0;
+            return CartridgeRuntime.broadcast(cartridgeId, { type: 'effects:changed', effects: this.list() });
+        }
+    };
+
+
+    // --- 카트리지 로딩 화면 (확장 4.0.9) ---
+    // 카트리지를 가져오거나(설정 창) 라이브러리·작품 자동 불러오기로 열 때, 진행률과 남은 시간을 화면 가운데에 보인다.
+    // 단계: 읽기(파일 → 메모리) → 풀기(ZIP·보호 카트리지 항목) → 저장(라이브러리) → 적용.
+    // 남은 시간은 지금 단계의 실제 속도(바이트/초)로 어림하고, 아직 안 한 풀기는 이 기기에서 지난번에 잰 속도로 어림한다.
+    // 막대는 「지난 시간 ÷ (지난 시간 + 남은 시간)」 이라 남은 시간과 어긋나지 않고, 뒤로 가지 않는다.
+    // 로딩 중이 아닐 때 ZipStore·CartridgeProtect 가 부르면 아무것도 하지 않는다.
+    const CartridgeLoading = {
+        PHASE_TEXT: { read: '파일 읽는 중', unpack: '압축 푸는 중', save: '라이브러리에 저장하는 중', apply: '카트리지 적용하는 중' },
+        RATE_KEY: 'vnEngineUnpackRate',
+        DEFAULT_RATES: { read: 150 * 1048576, unpack: 35 * 1048576 },
+        TAIL_SECONDS: { read: 0.8, unpack: 0.6, save: 0.4, apply: 0.3 },   // 그 단계 뒤에 남은 저장·적용 어림
+        session: null,
+        element: null,
+        lastPaint: 0,
+
+        begin(title, totalBytes = 0) {
+            const now = performance.now();
+            this.session = { title: String(title || '카트리지'), startedAt: now, phase: 'read', phaseStartedAt: now, done: 0, total: Number(totalBytes) || 0, detail: '', shown: 0, hidden: false };
+            this.render(true);
+        },
+
+        end() {
+            const session = this.session;
+            this.session = null;
+            if (session?.unpackRate) {
+                try { localStorage.setItem(this.RATE_KEY, String(Math.round(session.unpackRate))); } catch (error) { /* 기억 못 해도 된다 */ }
+            }
+            if (this.element) this.element.remove();
+            this.element = null;
+        },
+
+        // 확인 창(confirm)을 띄우는 동안에는 가린다. 다음 단계에서 다시 보인다.
+        hide() {
+            if (!this.session) return;
+            this.session.hidden = true;
+            this.render(true);
+        },
+
+        formatBytes(bytes) {
+            if (!(bytes > 0)) return '0MB';
+            return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)}MB` : `${Math.max(1, Math.round(bytes / 1024))}KB`;
+        },
+
+        priorUnpackRate() {
+            try {
+                const saved = Number(localStorage.getItem(this.RATE_KEY));
+                if (saved > 1048576) return saved;
+            } catch (error) { /* 없으면 기본값 */ }
+            return this.DEFAULT_RATES.unpack;
+        },
+
+        // 지금 단계의 속도. 시작한 지 얼마 안 됐거나 거의 안 했으면 기본값.
+        liveRate(phase) {
+            const session = this.session;
+            const seconds = (performance.now() - session.phaseStartedAt) / 1000;
+            if (seconds > 0.3 && session.done > 0) return session.done / seconds;
+            return phase === 'unpack' ? this.priorUnpackRate() : this.DEFAULT_RATES.read;
+        },
+
+        // 남은 초. 숫자를 못 잡으면 null.
+        remainingSeconds() {
+            const session = this.session;
+            const total = session.total;
+            if (session.phase === 'save' || session.phase === 'apply') return this.TAIL_SECONDS[session.phase];
+            if (!total) return null;
+            const left = Math.max(0, total - session.done);
+            if (session.phase === 'read') return left / this.liveRate('read') + total / this.priorUnpackRate() + this.TAIL_SECONDS.read;
+            const rate = this.liveRate('unpack');
+            session.unpackRate = (performance.now() - session.phaseStartedAt) > 300 ? rate : session.unpackRate;
+            return left / rate + this.TAIL_SECONDS.unpack;
+        },
+
+        remainingText(seconds) {
+            const session = this.session;
+            if (session.phase === 'save' || session.phase === 'apply') return '거의 다 됐어요';
+            const elapsed = (performance.now() - session.phaseStartedAt) / 1000;
+            if (seconds === null || elapsed < 0.3) return '남은 시간 계산 중…';
+            if (seconds < 1.5) return '곧 끝나요';
+            if (seconds < 60) return `남은 시간 약 ${Math.ceil(seconds)}초`;
+            return `남은 시간 약 ${Math.floor(seconds / 60)}분 ${Math.ceil(seconds % 60)}초`;
+        },
+
+        ensureElement() {
+            if (this.element && document.body.contains(this.element)) return this.element;
+            const overlay = document.createElement('div');
+            overlay.id = 'vn-cartridge-loading';
+            overlay.setAttribute('role', 'progressbar');
+            overlay.setAttribute('aria-valuemin', '0');
+            overlay.setAttribute('aria-valuemax', '100');
+            overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483600;display:flex;align-items:center;justify-content:center;background:rgba(8,10,16,.72);font-family:inherit;';
+            overlay.innerHTML = '<div style="width:min(420px,calc(100vw - 32px));box-sizing:border-box;padding:22px 24px;border-radius:14px;background:#161a24;color:#e8ecf4;box-shadow:0 18px 50px rgba(0,0,0,.45);border:1px solid rgba(255,255,255,.08)">'
+                + '<div data-part="title" style="font-size:15px;font-weight:700;margin-bottom:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></div>'
+                + '<div data-part="phase" style="font-size:13px;color:#aab3c5;margin-bottom:14px"></div>'
+                + '<div style="height:10px;border-radius:5px;background:#2a3142;overflow:hidden"><div data-part="bar" style="height:100%;width:0;border-radius:5px;background:linear-gradient(90deg,#5b8cff,#8fb3ff);transition:width .15s linear"></div></div>'
+                + '<div style="display:flex;justify-content:space-between;gap:12px;margin-top:10px;font-size:13px"><span data-part="percent" style="font-weight:700;font-variant-numeric:tabular-nums"></span><span data-part="remaining" style="color:#aab3c5;font-variant-numeric:tabular-nums"></span></div>'
+                + '</div>';
+            document.body.appendChild(overlay);
+            this.element = overlay;
+            return overlay;
+        },
+
+        render(force = false) {
+            const session = this.session;
+            if (!session || typeof document === 'undefined' || !document.body) return;
+            const now = performance.now();
+            if (!force && now - this.lastPaint < 100) return;
+            this.lastPaint = now;
+            const overlay = this.ensureElement();
+            overlay.style.display = session.hidden ? 'none' : 'flex';
+            const remaining = this.remainingSeconds();
+            const elapsed = (now - session.startedAt) / 1000;
+            if (remaining !== null) session.shown = Math.max(session.shown, Math.min(0.99, elapsed / (elapsed + remaining)));
+            if (session.finished) session.shown = 1;
+            const percent = Math.floor(session.shown * 100);
+            overlay.setAttribute('aria-valuenow', String(percent));
+            const part = name => overlay.querySelector(`[data-part="${name}"]`);
+            part('title').textContent = `💿 ${session.title}`;
+            part('phase').textContent = session.detail ? `${this.PHASE_TEXT[session.phase]} · ${session.detail}` : this.PHASE_TEXT[session.phase];
+            part('bar').style.width = `${(session.shown * 100).toFixed(1)}%`;
+            part('percent').textContent = `${percent}%`;
+            part('remaining').textContent = this.remainingText(remaining);
+        },
+
+        // 화면을 한 번 그릴 틈을 준다. 탭이 가려져 requestAnimationFrame 이 멈춰도 50ms 뒤에는 넘어간다.
+        yieldFrame() {
+            return new Promise(resolve => {
+                let done = false;
+                const finish = () => { if (!done) { done = true; resolve(); } };
+                try { requestAnimationFrame(() => setTimeout(finish, 0)); } catch (error) { /* 없는 환경 */ }
+                setTimeout(finish, 50);
+            });
+        },
+
+        enter(phase, detail = '') {
+            const session = this.session;
+            if (session.phase !== phase) Object.assign(session, { phase, phaseStartedAt: performance.now(), done: 0 });
+            Object.assign(session, { detail, hidden: false });
+        },
+
+        async setPhase(phase, detail = '') {
+            if (!this.session) return;
+            this.enter(phase, detail);
+            this.render(true);
+            await this.yieldFrame();
+        },
+
+        // 파일·Blob 을 읽는다. 로딩 중이면 FileReader 로 읽어 진행률을 보인다.
+        readFile(file, fallback = null) {
+            if (!this.session || typeof FileReader === 'undefined') {
+                if (fallback) return fallback(file);
+                return file.arrayBuffer();
+            }
+            const total = Number(file.size) || this.session.total || 0;
+            this.session.total = total;
+            this.enter('read', total ? `0MB / ${this.formatBytes(total)}` : '');
+            this.render(true);
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onprogress = event => {
+                    if (!this.session) return;
+                    const size = event.lengthComputable ? event.total : total;
+                    this.session.done = event.loaded;
+                    if (size) this.session.total = size;
+                    this.session.detail = size ? `${this.formatBytes(event.loaded)} / ${this.formatBytes(size)}` : '';
+                    this.render();
+                };
+                reader.onload = event => resolve(event.target.result);
+                reader.onerror = () => reject(reader.error || new Error('파일을 읽을 수 없습니다.'));
+                reader.readAsArrayBuffer(file);
+            });
+        },
+
+        // ZipStore.read · CartridgeProtect.open 이 항목 하나를 풀 때마다 부른다. 가끔 화면을 그릴 틈을 준다.
+        async unpacked(filesDone, filesTotal, bytesDone, bytesTotal) {
+            const session = this.session;
+            if (!session) return;
+            this.enter('unpack', `파일 ${filesDone} / ${filesTotal}`);
+            session.done = bytesDone;
+            if (bytesTotal) session.total = bytesTotal;
+            const now = performance.now();
+            if (now - this.lastPaint < 120 && filesDone < filesTotal) return;
+            this.render(true);
+            await this.yieldFrame();
+        },
+
+        // 라이브러리 저장 · 적용 단계를 보이며 일을 한다. 로딩 중이 아니면 그냥 한다.
+        async saving(task) {
+            await this.setPhase('save');
+            return await task();
+        },
+
+        async applying(task) {
+            await this.setPhase('apply');
+            const result = await task();
+            if (this.session) { this.session.finished = true; this.render(true); }
+            return result;
+        }
+    };
+
+
+    // --- 카트리지 음악 음량 · 파일 저장/열기 (확장 4.0.11) ---
+    // 카트리지 화면은 격리된 액자라 내려받기·파일 고르기를 스스로 못 한다. 바깥 페이지(엔진)가 대신 한다.
+    // 무엇을 저장하고 어떻게 읽을지는 카트리지 코드가 정한다. 엔진은 글을 파일로 내리고, 고른 파일의 글을 돌려줄 뿐이다.
+
+    // 이 카트리지가 트는 음악(BGM)의 음량 배율 0~1. 엔진 음량(globalVolume)에 곱한다. 이야기(작품)·카트리지마다 기억한다.
+    const CartridgeMusicGain = {
+        storagePrefix: 'vnEngineMusicGain',
+        cache: null,
+
+        getKey(cartridgeId) {
+            return `${this.storagePrefix}:${getCurrentTargetId()?.id || 'manual'}:${cartridgeId}`;
+        },
+
+        value() {
+            const cartridgeId = typeof CartridgeRuntime !== 'undefined' ? CartridgeRuntime.activeCartridge?.manifest?.id : null;
+            if (!cartridgeId) return 1;
+            const key = this.getKey(cartridgeId);
+            if (this.cache && this.cache.key === key) return this.cache.value;
+            let value = 1;
+            try {
+                const raw = localStorage.getItem(key);
+                const number = Number(raw);
+                if (raw !== null && Number.isFinite(number)) value = Math.max(0, Math.min(1, number));
+            } catch (error) { /* 기억이 없으면 1 */ }
+            this.cache = { key, value };
+            return value;
+        },
+
+        set(value) {
+            const cartridgeId = CartridgeRuntime.activeCartridge?.manifest?.id;
+            const number = Number(value);
+            if (!cartridgeId || !Number.isFinite(number)) return false;
+            const clamped = Math.max(0, Math.min(1, number));
+            const key = this.getKey(cartridgeId);
+            try { localStorage.setItem(key, String(clamped)); } catch (error) { /* 기억 못 해도 지금은 바꾼다 */ }
+            this.cache = { key, value: clamped };
+            AudioManager.updateVolume();
+            return true;
+        }
+    };
+
+    const CartridgeFiles = {
+        MAX_BYTES: 10 * 1048576,
+
+        // 글을 파일로 내려받게 한다. 이름은 .json 이나 .txt 로 끝나게 고친다.
+        save(name, text) {
+            const body = String(text === undefined || text === null ? '' : text);
+            if (body.length > this.MAX_BYTES) return { ok: false, reason: 'too-large', name: '' };
+            let fileName = String(name || 'cartridge-data.json').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_').trim().slice(0, 120) || 'cartridge-data.json';
+            if (!/\.(json|txt)$/i.test(fileName)) fileName += '.json';
+            const type = /\.txt$/i.test(fileName) ? 'text/plain' : 'application/json';
+            try {
+                const url = URL.createObjectURL(new Blob([body], { type: `${type};charset=utf-8` }));
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = fileName;
+                link.style.display = 'none';
+                document.body.appendChild(link);
+                link.click();
+                setTimeout(() => { URL.revokeObjectURL(url); link.remove(); }, 2000);
+                return { ok: true, reason: '', name: fileName };
+            } catch (error) {
+                console.warn('VN Engine: 파일을 내려받지 못했습니다.', error);
+                return { ok: false, reason: 'failed', name: '' };
+            }
+        },
+
+        // 파일 고르는 창을 띄워 고른 파일의 글을 돌려준다. 카트리지 화면에서 버튼을 누른 바로 그 순간에 불러야 창이 뜬다.
+        open(accept) {
+            return new Promise(resolve => {
+                const input = document.createElement('input');
+                input.type = 'file';
+                input.accept = /^[\w.,/*+ -]{1,80}$/.test(String(accept || '')) ? String(accept) : '.json';
+                input.style.display = 'none';
+                let settled = false;
+                const finish = result => {
+                    if (settled) return;
+                    settled = true;
+                    input.remove();
+                    resolve(result);
+                };
+                input.addEventListener('change', async () => {
+                    const file = input.files && input.files[0];
+                    if (!file) { finish({ ok: false, reason: 'cancel', name: '', text: '' }); return; }
+                    if (file.size > this.MAX_BYTES) { finish({ ok: false, reason: 'too-large', name: file.name, text: '' }); return; }
+                    try { finish({ ok: true, reason: '', name: file.name, text: await file.text() }); }
+                    catch (error) { finish({ ok: false, reason: 'read', name: file.name, text: '' }); }
+                });
+                input.addEventListener('cancel', () => finish({ ok: false, reason: 'cancel', name: '', text: '' }));
+                document.body.appendChild(input);
+                try { input.click(); }
+                catch (error) { finish({ ok: false, reason: 'blocked', name: '', text: '' }); }
+            });
+        }
+    };
+
+
+    // --- 감상 모드 (확장 4.0.12) ---
+    // 메뉴 버튼 옆 카메라 버튼을 누르면 대사창·정보 바·메뉴·선택지 같은 UI 를 숨기고
+    // 배경·인물·이벤트 CG·화면 효과만 남긴다. 화면 아무 데나 누르거나 키(Esc·Enter·Space)를 누르면 돌아온다.
+    // 카트리지 모듈에는 'view:mode' { on } 로 알린다 (VNCartridge.on('view', fn), VNCartridge.viewMode).
+    // 스킨: 버튼은 [data-vn-part="view-button"], 감상 중인 화면 루트는 &.vn-view-mode 로 꾸민다.
+    // 버튼 자리는 메뉴 버튼 왼쪽에 맞춰 엔진이 잰다 (스킨이 메뉴 버튼 크기·자리를 바꿔도 따라간다).
+    const ViewMode = {
+        GAP: 8,
+        on: false,
+        container: null, menuButton: null, statusWindow: null, button: null, catcher: null,
+        ICON: '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8.5A1.5 1.5 0 0 1 5.5 7h2.3l1.4-2h5.6l1.4 2h2.3A1.5 1.5 0 0 1 20 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 17.5z"/><circle cx="12" cy="13" r="3.6"/></svg>',
+
+        // 감상 중에 숨기는 VN 위젯. 배경·인물·이벤트 CG·화면 효과·화면 덮개·방 화면 인물은 남긴다.
+        HIDDEN: [
+            '[data-vn-part="dialogue"]', '[data-vn-part="status-bar"]', '[data-vn-part="menu-button"]',
+            '[data-vn-part="view-button"]', '[data-vn-part="script-choices"]', '[data-vn-part="hotspot-layer"]',
+            '.vn-home-notice', '.vn-home-choices', '.vn-home-toast'
+        ],
+
+        css() {
+            const root = `#${DOM_IDS.CONTAINER}`;
+            // 버튼 기본 모양은 :where() 로 특이도를 낮춰, 카트리지 스킨이 언제 깔리든 스킨이 이긴다
+            const base = `:where(${root})`;
+            const hidden = this.HIDDEN.map(part => `${root}.vn-view-mode ${part}`).join(',');
+            return [
+                `${base} [data-vn-part="view-button"]{position:absolute;z-index:5;top:var(--vn-ui-inset);right:calc(var(--vn-ui-inset) + 110px);display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;min-width:48px;height:48px;padding:0 12px;border:1px solid rgba(255,255,255,0.35);border-radius:8px;background:var(--vn-menu-button-bg);color:var(--vn-menu-button-text);box-shadow:0 4px 14px rgba(0,0,0,0.24);backdrop-filter:blur(8px);cursor:pointer;pointer-events:auto;transition:background-color 0.2s,transform 0.2s;}`,
+                `${base} [data-vn-part="view-button"]:hover{background:var(--vn-menu-button-bg-hover);transform:translateY(-1px);}`,
+                `${base} [data-vn-part="view-button"]:focus-visible{outline:2px solid currentColor;outline-offset:2px;}`,
+                `${base} [data-vn-part="view-button"] svg{display:block;width:22px;height:22px;}`,
+                `${root} [data-vn-part="view-button"][hidden]{display:none;}`,
+                // 감상 중: 위젯은 서서히 사라지고, 화면 전체를 덮는 투명한 판이 누름을 받는다
+                `${hidden}{opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:opacity 0.22s ease,visibility 0s linear 0.22s!important;}`,
+                `${root} [data-vn-part="view-catcher"]{position:absolute;inset:0;z-index:1000;display:none;pointer-events:auto;cursor:pointer;background:transparent;-webkit-tap-highlight-color:transparent;}`,
+                `${root}.vn-view-mode [data-vn-part="view-catcher"]{display:block;}`,
+                '@media (prefers-reduced-motion: reduce){' + `${hidden}{transition:none!important;}` + '}'
+            ].join('\n');
+        },
+
+        install(container, elements) {
+            if (!container || this.container === container) return;
+            this.container = container;
+            this.menuButton = elements.menuButton || null;
+            this.statusWindow = elements.statusWindow || null;
+            const style = document.createElement('style');
+            style.id = 'vn-view-mode-style';
+            style.textContent = this.css();
+            (document.head || document.documentElement).appendChild(style);
+
+            const button = document.createElement('button');
+            button.id = 'vn-view-button';
+            button.type = 'button';
+            button.dataset.vnPart = 'view-button';
+            button.title = '감상 모드';
+            button.setAttribute('aria-label', '감상 모드 (UI 숨기기)');
+            button.innerHTML = this.ICON;
+            button.addEventListener('click', event => { event.stopPropagation(); this.enter(); });
+            if (this.menuButton && this.menuButton.parentElement === container) this.menuButton.before(button);
+            else container.appendChild(button);
+            this.button = button;
+
+            const catcher = document.createElement('div');
+            catcher.id = 'vn-view-catcher';
+            catcher.dataset.vnPart = 'view-catcher';
+            catcher.setAttribute('role', 'button');
+            catcher.setAttribute('aria-label', '감상 모드 끝내기');
+            catcher.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); this.exit(); });
+            container.appendChild(catcher);
+            this.catcher = catcher;
+
+            // 감상 중에는 키 하나로 돌아온다. 다른 키 처리(대사 넘기기 등)에 닿지 않게 먼저 받는다.
+            window.addEventListener('keydown', event => {
+                if (!this.on || event.ctrlKey || event.altKey || event.metaKey) return;
+                if (!['Escape', 'Enter', ' ', 'Spacebar'].includes(event.key)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                this.exit();
+            }, true);
+
+            const place = () => this.place();
+            if (typeof ResizeObserver === 'function') {
+                const observer = new ResizeObserver(place);
+                observer.observe(container);
+                if (this.menuButton) observer.observe(this.menuButton);
+            }
+            // VN 화면이 켜지거나(방 화면 ↔ 대화 화면 포함) 스킨이 바뀌면 바로 다시 잰다. 그리기 주기를 기다리지 않는다.
+            if (typeof MutationObserver === 'function') {
+                new MutationObserver(() => { if (!this.on) Promise.resolve().then(place); })
+                    .observe(container, { attributes: true, attributeFilter: ['class', 'style'] });
+            }
+            window.addEventListener('resize', place);
+            requestAnimationFrame(place);
+        },
+
+        // 메뉴 버튼 바로 왼쪽, 같은 높이에 둔다. 정보 바가 같은 줄이면 버튼과 겹치지 않게 폭을 줄인다.
+        place() {
+            const button = this.button, menu = this.menuButton, container = this.container;
+            if (!button || !menu || !container) return;
+            const box = container.getBoundingClientRect();
+            const menuRect = menu.getBoundingClientRect();
+            if (!box.width || !menuRect.width) return;   // VN 화면이 꺼져 있거나 메뉴가 숨겨져 있다
+            button.style.top = `${Math.round(menuRect.top - box.top)}px`;
+            button.style.right = `${Math.round(box.right - menuRect.left + this.GAP)}px`;
+            button.style.height = `${Math.round(menuRect.height)}px`;
+            button.style.minWidth = `${Math.round(menuRect.height)}px`;
+            const status = this.statusWindow;
+            if (!status) return;
+            status.style.maxWidth = '';
+            const statusRect = status.getBoundingClientRect();
+            const buttonRect = button.getBoundingClientRect();
+            const sameRow = statusRect.width > 0 && statusRect.top < buttonRect.bottom && statusRect.bottom > buttonRect.top;
+            if (!sameRow || statusRect.left >= buttonRect.left) return;
+            const skinMax = parseFloat(getComputedStyle(status).maxWidth);
+            const room = Math.floor(buttonRect.left - this.GAP - statusRect.left);
+            const limit = Number.isFinite(skinMax) ? Math.min(skinMax, room) : room;
+            status.style.maxWidth = `${Math.max(80, limit)}px`;
+        },
+
+        enter() {
+            if (this.on || !this.container) return;
+            this.on = true;
+            this.container.classList.add('vn-view-mode');
+            this.button?.setAttribute('aria-pressed', 'true');
+            this.announce();
+        },
+
+        exit() {
+            if (!this.on) return;
+            this.on = false;
+            this.container?.classList.remove('vn-view-mode');
+            this.button?.setAttribute('aria-pressed', 'false');
+            this.announce();
+            requestAnimationFrame(() => this.place());
+        },
+
+        announce() {
+            const cartridgeId = CartridgeRuntime.activeCartridge?.manifest?.id;
+            if (!cartridgeId) return;
+            try { CartridgeRuntime.broadcast(cartridgeId, { type: 'view:mode', on: this.on }); }
+            catch (error) { console.warn('VN Engine: 감상 모드를 모듈에 알리지 못했습니다.', error); }
+        }
+    };
+
+
+    // --- 응답 다시 받기 (확장 4.0.14) ---
+    // 크랙 보내기 버튼은 하나다 (2026-12-03 크랙 코드 확인):
+    //   IDLE             화살표 · aria-label "메시지 보내기" · 켜짐
+    //   SENDING/PENDING  같은 버튼이 꺼짐 (disabled)
+    //   GENERATING       네모(M6 6h12v12H6Z) · aria-label "생성 중지"
+    // 생성이 실패하면 응답 없이 IDLE 로 돌아오고, 보낸 글을 크랙 입력창에 되돌려 놓는다 (네모가 안 뜨고 실패할 수도 있다).
+    // 엔진이 보낸 글이 그렇게 끝나면 — 버튼이 바쁜 걸 봤거나 · 글이 입력창에 되돌아왔거나 · 보낸 지 오래인데 그동안 IDLE —
+    // IDLE 이 CHECK_MS 이어진 뒤 새 응답을 직접 확인하고, WAIT_EMPTY 번 연달아 없으면 같은 최종 글을 다시 보낸다. 최대 MAX 번.
+    // 유저가 크랙의 "생성 중지"를 직접 누른 경우 · 채팅방이 바뀐 경우 · VN 을 끈 경우 · 오래된 글은 다시 보내지 않는다.
+    // 스킨: 알림은 [data-vn-part="retry-notice"] (대사창 안에 두고, 기본 모양은 대사창 바로 위 오른쪽).
+    const ReplyRetry = {
+        MAX: 2,
+        WAIT_EMPTY: 2,
+        CHECK_MS: 3000,
+        NO_START_MS: 8000,
+        KEEP_MS: 10 * 60 * 1000,
+        NOTICE: '응답을 재생성 합니다(이전 생성은 크래커가 차감되지 않았습니다)',
+        GIVE_UP: '응답이 오지 않았습니다. 다시 보내 주세요.',
+        last: null,          // { chatId, message, at, tries, started, stopped, idleSince, empties }
+        busy: false,
+        verifying: false,
+        timer: null,
+        noticeTimer: null,
+
+        // 엔진이 글을 보냈다 (UIManager.sendMessage 의 전송 버튼 누른 뒤). retry 면 다시 보낸 것이라 횟수를 이어 간다.
+        remember(chatId, message, retry) {
+            const fresh = { at: Date.now(), started: false, stopped: false, idleSince: 0, empties: 0 };
+            if (retry && this.last) Object.assign(this.last, fresh);
+            else this.last = Object.assign({ chatId: chatId || null, message: String(message || ''), tries: 0 }, fresh);
+            if (!this.last.message.trim()) { this.drop(); return; }
+            clearInterval(this.timer);
+            this.timer = setInterval(() => this.tick(), 400);
+        },
+        generationStarted() { if (this.last) this.last.started = true; },
+        userStopped() { if (this.last) this.last.stopped = true; },
+        arrived() { this.drop(); },
+        reset() { this.busy = false; this.drop(); },
+        drop() {
+            this.last = null;
+            clearInterval(this.timer);
+            this.timer = null;
+            this.hideNotice();
+        },
+        giveUp() { this.drop(); this.showNotice(this.GIVE_UP, 7000); },
+
+        // 크랙 보내기 버튼 (엔진 화면 밖, 입력창 근처). 이름표로 찾는다.
+        sendButton() {
+            const input = CrackComposer.find();
+            const buttons = input ? CrackComposer.nearbyButtons(input) : [...document.querySelectorAll('button')].filter(b => !CrackComposer.isEngineElement(b));
+            return buttons.find(b => /^(메시지 보내기|생성 중지)$/.test(b.getAttribute('aria-label') || '')) || null;
+        },
+        // 'generating' | 'busy'(보내는 중) | 'idle' | 'unknown'(버튼을 못 찾음)
+        crackState() {
+            if (document.querySelector(UI_SELECTORS.GENERATING_BTN)) return 'generating';
+            const button = this.sendButton();
+            if (!button) return 'unknown';
+            if (button.getAttribute('aria-label') === '생성 중지') return 'generating';
+            return button.disabled ? 'busy' : 'idle';
+        },
+        // 크랙이 실패하며 보낸 글을 입력창에 되돌려 놓았는가
+        restored(last) {
+            const input = CrackComposer.find();
+            if (!input) return false;
+            const squash = value => String(value || '').replace(/\s+/g, '');
+            const now = squash(CrackComposer.readText(input));
+            return !!now && now === squash(last.message);
+        },
+
+        async tick() {
+            const last = this.last;
+            if (!last) { this.drop(); return; }
+            if (!isEngineActive || getChatInfoFromUrl()?.id !== last.chatId || Date.now() - last.at > this.KEEP_MS) { this.drop(); return; }
+            if (this.busy || this.verifying || UIManager.isSendingMessage) return;
+            const state = this.crackState();
+            if (state !== 'idle') {
+                if (state !== 'unknown') last.started = true;
+                last.idleSince = 0;
+                last.empties = 0;
+                return;
+            }
+            if (last.stopped) { this.drop(); return; }
+            // 아직 보내는 중일 수 있다 (크랙이 보내기 전 확인을 하는 동안은 IDLE · 글도 입력창에 남아 있다). IDLE 이 이어져야 본다.
+            if (!last.started && !this.restored(last) && Date.now() - last.at < this.NO_START_MS) return;
+            if (!last.idleSince) { last.idleSince = Date.now(); return; }
+            if (Date.now() - last.idleSince < this.CHECK_MS) return;
+            this.verifying = true;
+            let result = 'skipped';
+            try {
+                result = await checkForNewMessages();
+            } catch (error) {
+                result = 'failed';
+            } finally {
+                this.verifying = false;
+            }
+            if (this.last !== last) return;            // 그 사이 응답이 왔다 (arrived → drop)
+            if (result === 'arrived') { this.drop(); return; }
+            last.idleSince = Date.now();
+            if (result === 'empty') last.empties += 1;
+            if (last.empties >= this.WAIT_EMPTY) this.retry();
+        },
+
+        async retry() {
+            const last = this.last;
+            if (!last || this.busy) return;
+            if (last.tries >= this.MAX) { this.giveUp(); return; }
+            if (!isEngineActive || UIManager.isSendingMessage || this.crackState() !== 'idle') return;
+            last.tries += 1;
+            this.busy = true;
+            this.showNotice(this.NOTICE, 0);
+            let ok = false;
+            try {
+                // 처음 보낸 글은 이미 문맥 대기열이 붙은 최종 글이다. 그대로(raw) 보내고, 전투 전송 보류에도 걸리지 않게 한다.
+                ok = await UIManager.sendMessage({ fromPending: true, message: last.message, silent: true, replyRetry: true, academyBattleBypass: true, academyBattleRaw: true });
+            } catch (error) {
+                ok = false;
+            } finally {
+                this.busy = false;
+            }
+            if (ok !== true) this.giveUp();
+        },
+
+        noticeElement() {
+            const box = UIManager.elements?.dialogueBox || document.getElementById(DOM_IDS.DIALOGUE_BOX);
+            if (!box) return null;
+            if (!document.getElementById('vn-retry-notice-style')) {
+                const style = document.createElement('style');
+                style.id = 'vn-retry-notice-style';
+                style.textContent = this.css();
+                (document.head || document.documentElement).appendChild(style);
+            }
+            let el = box.querySelector('[data-vn-part="retry-notice"]');
+            if (!el) {
+                el = document.createElement('div');
+                el.className = 'vn-retry-notice';
+                el.dataset.vnPart = 'retry-notice';
+                el.setAttribute('role', 'status');
+                el.hidden = true;
+                box.appendChild(el);
+            }
+            return el;
+        },
+        showNotice(text, ms) {
+            const el = this.noticeElement();
+            if (!el) return;
+            clearTimeout(this.noticeTimer);
+            el.textContent = text;
+            el.hidden = false;
+            if (ms) this.noticeTimer = setTimeout(() => this.hideNotice(), ms);
+        },
+        hideNotice() {
+            clearTimeout(this.noticeTimer);
+            this.noticeTimer = null;
+            const el = document.querySelector('[data-vn-part="retry-notice"]');
+            if (el) el.hidden = true;
+        },
+        css() {
+            return [
+                ':where(.vn-retry-notice){position:absolute;bottom:calc(100% + 6px);right:16px;z-index:4;box-sizing:border-box;max-width:calc(100% - 32px);padding:3px 10px;border-radius:10px;background:rgba(0,0,0,0.55);color:rgba(255,255,255,0.88);font-size:12px;line-height:1.5;text-align:right;word-break:keep-all;pointer-events:none;}',
+                '.vn-retry-notice[hidden]{display:none;}'
+            ].join('\n');
+        }
+    };
+    // 유저가 크랙의 "생성 중지"(네모) 버튼을 직접 누르면 다시 보내지 않는다
+    document.addEventListener('click', event => {
+        const button = event.target && event.target.closest ? event.target.closest('button') : null;
+        if (button && (button.getAttribute('aria-label') === '생성 중지' || button.querySelector('path[d="M6 6h12v12H6Z"]'))) ReplyRetry.userStopped();
+    }, true);
+
 
     // --- 보류된 대화 ---
     // 입력에 모듈 명령 토큰(예: \항해)이 있으면 바로 보내지 않고 여기에 담아 둔다.
@@ -3093,7 +4505,7 @@ window.VNCartridge = (function () {
         if (!preset.packageId) return { cartridge: this._getCartridgeForPreset(preset), files: new Map() };
         const storedPackage = await CartridgePackageStore.get(preset.packageId);
         if (!storedPackage?.blob) throw new Error('설치된 카트리지 패키지를 찾을 수 없습니다. 다시 가져와주세요.');
-        const buffer = await storedPackage.blob.arrayBuffer();
+        const buffer = await CartridgeLoading.readFile(storedPackage.blob);
         return await CartridgePackageReader.readArrayBuffer(buffer, storedPackage.fileName || `${preset.packageId}${CARTRIDGE_EXTENSION}`);
     },
 
@@ -3111,8 +4523,12 @@ window.VNCartridge = (function () {
 
         if (confirm(`[${preset.name}] 설정을 적용하시겠습니까?`)) {
             try {
-                const loaded = await this._loadPresetPackage(preset);
-                this._applySettingsData(loaded.cartridge.presentation, loaded.cartridge, loaded.files);
+                CartridgeLoading.begin(preset.name);
+                let loaded;
+                try {
+                    loaded = await this._loadPresetPackage(preset);
+                    await CartridgeLoading.applying(() => this._applySettingsData(loaded.cartridge.presentation, loaded.cartridge, loaded.files));
+                } finally { CartridgeLoading.end(); }
                 this.lastLoadedId = preset.storyId; // 현재 로드된 ID 기억
                 SettingsManager.close();
                 this.showToast(`💿 "${preset.name}" 설정이 적용되었습니다.`);
@@ -3140,8 +4556,12 @@ window.VNCartridge = (function () {
             // 1. 매칭되는 프리셋이 있으면 -> 적용
             console.log(`VN Engine: Auto-loading preset for ${target.id}`);
             try {
-                const loaded = await this._loadPresetPackage(match);
-                this._applySettingsData(loaded.cartridge.presentation, loaded.cartridge, loaded.files);
+                CartridgeLoading.begin(match.name);
+                let loaded;
+                try {
+                    loaded = await this._loadPresetPackage(match);
+                    await CartridgeLoading.applying(() => this._applySettingsData(loaded.cartridge.presentation, loaded.cartridge, loaded.files));
+                } finally { CartridgeLoading.end(); }
                 this.showToast(`🔄 작품 ID 감지: "${match.name}" 설정이 적용되었습니다.`);
             } catch (error) {
                 console.error('VN Engine: 카트리지 자동 로드 실패', error);
@@ -3747,8 +5167,9 @@ window.VNCartridge = (function () {
                     }
 
                     setImporting(true, file.name);
+                    CartridgeLoading.begin(file.name, file.size);
                     try {
-                        const fileData = await readFileAsArrayBuffer(file);
+                        const fileData = await CartridgeLoading.readFile(file, readFileAsArrayBuffer);
                         const packageData = await CartridgePackageReader.readArrayBuffer(fileData, file.name);
                         const cartridge = packageData.cartridge;
                         const enabledModules = Object.entries(cartridge.modules)
@@ -3756,26 +5177,28 @@ window.VNCartridge = (function () {
                             .map(([moduleId]) => moduleId);
 
                         // 다른 작품용이면 여기서는 적용하지 않는다. 라이브러리에 넣어 두면 그 작품에 들어갈 때 저절로 적용된다 (엔진 3.38.0).
+                        CartridgeLoading.hide();   // 확인 창을 띄우는 동안 가린다
                         const mismatch = LibraryManager.storyMismatch(cartridge);
                         if (mismatch) {
                             if (confirm(`${mismatch}\n\n이 페이지에는 적용할 수 없습니다.\n[확인] -> 라이브러리에 저장만 하기 (그 작품에 들어가면 저절로 적용)\n[취소] -> 그만두기`)) {
-                                if (packageData.packageType !== 'legacy-json') await LibraryManager.addPackage(packageData, file.name);
+                                if (packageData.packageType !== 'legacy-json') await CartridgeLoading.saving(() => LibraryManager.addPackage(packageData, file.name));
                                 else LibraryManager.addPreset(cartridge, cartridge.manifest.name, cartridge.manifest.coverUrl);
                                 document.querySelector('[data-tab="vn-tab-library"]')?.click();
                             }
                         } else if (confirm(`카트리지를 확인했습니다.\n이름: ${cartridge.manifest.name}\n버전: ${cartridge.manifest.version}\n활성 모듈: ${enabledModules.join(', ') || '없음'}\n\n[확인] -> 라이브러리에 저장하고 적용\n[취소] -> 저장하지 않고 즉시 적용`)) {
-                            if (packageData.packageType !== 'legacy-json') await LibraryManager.addPackage(packageData, file.name);
+                            if (packageData.packageType !== 'legacy-json') await CartridgeLoading.saving(() => LibraryManager.addPackage(packageData, file.name));
                             else LibraryManager.addPreset(cartridge, cartridge.manifest.name, cartridge.manifest.coverUrl);
-                            LibraryManager._applySettingsData(cartridge.presentation, cartridge, packageData.files);
+                            await CartridgeLoading.applying(() => LibraryManager._applySettingsData(cartridge.presentation, cartridge, packageData.files));
                             document.querySelector('[data-tab="vn-tab-library"]')?.click();
                         } else {
-                            LibraryManager._applySettingsData(cartridge.presentation, cartridge, packageData.files);
+                            await CartridgeLoading.applying(() => LibraryManager._applySettingsData(cartridge.presentation, cartridge, packageData.files));
                             alert(`카트리지가 적용되었습니다.\n활성 모듈: ${enabledModules.join(', ') || '없음'}`);
                         }
                     } catch (err) {
                         console.error(err);
                         alert('오류: ' + err.message);
                     } finally {
+                        CartridgeLoading.end();
                         setImporting(false);
                         importInput.value = '';
                     }
@@ -5036,7 +6459,11 @@ window.VNCartridge = (function () {
         start(rawText, options = {}) {
             if (this.cartridgeScript) this.endCartridgeScript('interrupted');
             this.cartridgeScript = options && options.cartridgeScript ? options.cartridgeScript : null;
+            AcademyBattleBridge.interrupted(this.academyBattlePlayback);
+            clearInterval(this.typingTimer); this.typingTimer = null; this.isTyping = false;
             this.playToken += 1;
+            this.academyBattlePlayback = options.academyBattlePlayback ? { ...options.academyBattlePlayback, playToken: this.playToken } : null;
+            this.academyBattleCompletionPending = false;
             this.isHolding = false;
             if (!this.cartridgeScript) {
                 UIManager.closeScriptChoices('interrupted');
@@ -5046,7 +6473,11 @@ window.VNCartridge = (function () {
             UIManager.hideBackButton();
 
             // 1. 일단 텍스트를 분석해서 큐시트를 만듭니다.
-            let parsedCues = this.parseCueSheet(rawText);
+            // 그림 바리에이션은 응답 글로 고른다. 같은 응답을 다시 그려도 같은 그림 (확장 4.0.6)
+            CartridgeRuntime.beginVariantRoll(rawText);
+            let parsedCues;
+            try { parsedCues = this.parseCueSheet(rawText); }
+            finally { CartridgeRuntime.endVariantRoll(); }
 
             if (SettingsManager.settings.characterMode === 'multi') {
                 // 한 응답에 장면이 여러 개 들어올 수 있다. 장면이 바뀌는 자리마다 정리한다.
@@ -5054,6 +6485,7 @@ window.VNCartridge = (function () {
             }
 
             this.cueSheet = parsedCues;
+            if (this.academyBattlePlayback) this.cueSheet.push({ type: 'academy_battle_reply_finished', playback: this.academyBattlePlayback });
 
             // 텍스트 시작 위치 설정 및 실행
             this.firstTextCueIndex = this.cueSheet.findIndex(c => c.type === 'dialogue' || c.type === 'action');
@@ -5154,6 +6586,9 @@ window.VNCartridge = (function () {
         next() { if (this.isHolding) return; if (this.isTyping) { this.skipTyping(); return; } this.currentIndex++; if (this.currentIndex >= this.cueSheet.length) { this.isFinished = true; this.endCartridgeScript('finished'); return; } this.processCue(this.cueSheet[this.currentIndex]); if (this.firstTextCueIndex !== -1 && this.currentIndex >= this.firstTextCueIndex) { UIManager.showBackButton(); } },
         previous() { if (this.isHolding) return; if (this.isTyping) this.skipTyping(); if (this.currentIndex <= this.firstTextCueIndex) return; for (let i = this.currentIndex - 1; i >= 0; i--) { const cue = this.cueSheet[i]; if (cue.type === 'dialogue' || cue.type === 'action') { this.currentIndex = i; this.processCue(cue); if (this.currentIndex < this.firstTextCueIndex) UIManager.hideBackButton(); return; } } },
         hide() {
+            AcademyBattleBridge.interrupted(this.academyBattlePlayback);
+            this.academyBattlePlayback = null;
+            this.academyBattleCompletionPending = false;
             this.playToken += 1;
             this.isHolding = false;
             this.endCartridgeScript('stopped');
@@ -5209,10 +6644,31 @@ window.VNCartridge = (function () {
             }, speed);
         },
         skipTyping() { clearInterval(this.typingTimer); this.isTyping = false; const dialogueElement = UIManager.getDialogueTextElement(); if (dialogueElement) dialogueElement.classList.remove('typing-effect'); const cue = this.cueSheet[this.currentIndex]; if (cue && (cue.type === 'action' || cue.type === 'dialogue')) { dialogueElement.innerHTML = this.formatText(cue.content).replace(/\n/g, '<br>'); } },
+        // 마지막 줄을 이미 넘긴 뒤의 대기 연출이 일시정지 중 끝난 경우만 복귀 시 완료한다.
+        resumeBattleReplyCompletion() {
+            if (!this.academyBattleCompletionPending || (typeof isPaused !== 'undefined' && isPaused)) return;
+            this.academyBattleCompletionPending = false;
+            this.next();
+        },
         async processCue(cue) {
+            const battlePlayToken = this.playToken;
             switch (cue.type) {
+                case 'academy_battle_reply_finished':
+                    if (typeof isPaused !== 'undefined' && isPaused) {
+                        this.academyBattleCompletionPending = true;
+                        this.currentIndex--;
+                        break;
+                    }
+                    if (cue.playback.playToken === this.playToken) {
+                        this.academyBattlePlayback = null;
+                        this.academyBattleCompletionPending = false;
+                        this.next(); // 먼저 원래 엔진의 대본 종료 상태가 된다.
+                        AcademyBattleBridge.finished(cue.playback);
+                    }
+                    break;
                 case 'character_update':
                     await UIManager.updateCharacter(cue.url, cue.characterId, cue.assetName);
+                    if (battlePlayToken !== this.playToken) return;
                     // 멀티 모드에서도 인물·CG 그림에 BGM 규칙을 건다 (단일 모드는 updateSingleCharacter 가 이미 건다)
                     if (SettingsManager.settings.characterMode === 'multi') AudioManager.checkAndPlay(cue.assetName || cue.url);
                     this.next();
@@ -5432,6 +6888,8 @@ window.VNCartridge = (function () {
             const characterContainerHTML = (SettingsManager.settings.characterMode === 'multi') ? `<div id="${DOM_IDS.CHAR_CONTAINER}"></div>` : `<div id="${DOM_IDS.CHAR_CONTAINER}"><img class="vn-character-cg" id="vn-cg-main"></div>`;
             container.innerHTML = `<div id="${DOM_IDS.BACKGROUND}"></div><div id="${DOM_IDS.HOME_FRAME_HOST}" data-vn-part="home-frame"></div><div id="${DOM_IDS.HOTSPOT_LAYER}" data-vn-part="hotspot-layer"></div><div id="${DOM_IDS.HOME_LAYER}" data-vn-part="home-layer"></div><div id="${DOM_IDS.IMAGE_VIEWER}" class="vn-image-viewer" data-vn-part="image-viewer" hidden><div class="vn-image-viewer-sheet"><button id="${DOM_IDS.IMAGE_VIEWER_CLOSE}" class="vn-image-viewer-close" type="button" aria-label="닫기">✕</button><img id="${DOM_IDS.IMAGE_VIEWER_IMG}" alt="" hidden /><p id="${DOM_IDS.IMAGE_VIEWER_MISSING}" class="vn-image-viewer-missing" hidden></p><p id="${DOM_IDS.IMAGE_VIEWER_CAPTION}" class="vn-image-viewer-caption"></p></div></div><img id="${DOM_IDS.EVENT_CG}" />${characterContainerHTML}<div id="${DOM_IDS.SCREEN_VEIL}" data-vn-part="screen-veil" aria-hidden="true"></div><button id="${DOM_IDS.MENU_BUTTON}" type="button" aria-expanded="false" data-vn-part="menu-button">☰ 메뉴</button><div id="${DOM_IDS.STATUS_WINDOW}" aria-label="현재 환경 정보" data-vn-part="status-bar"><span class="vn-status-field" data-status-field="date">—</span><span class="vn-status-field" data-status-field="weekday">—</span><span class="vn-status-field" data-status-field="time">—</span><span class="vn-status-field" data-status-field="dayPeriod">—</span><span class="vn-status-field" data-status-field="weather">—</span><span class="vn-status-field vn-status-location" data-status-field="location">—</span></div><div id="${DOM_IDS.DIALOGUE_BOX}" data-vn-part="dialogue"><div id="${DOM_IDS.CHAR_NAME}" data-vn-part="dialogue-name"></div><p id="${DOM_IDS.DIALOGUE_TEXT}" data-vn-part="dialogue-text"></p><div id="${DOM_IDS.BACK_BUTTON}" data-vn-part="dialogue-back">‹</div></div><div id="${DOM_IDS.SCRIPT_CHOICES}" data-vn-part="script-choices" role="group" aria-label="선택지"></div>`;
             document.body.appendChild(container);
+            // VN 화면을 새로 만들면 기억해 둔 화면 효과를 다시 깐다 (확장 4.0.7)
+            try { ScreenEffects.restore(); } catch (error) { /* 카트리지가 아직 없다 */ }
             this.elements = { container: document.getElementById(DOM_IDS.CONTAINER), background: document.getElementById(DOM_IDS.BACKGROUND), hotspotLayer: document.getElementById(DOM_IDS.HOTSPOT_LAYER), homeLayer: document.getElementById(DOM_IDS.HOME_LAYER), homeFrameHost: document.getElementById(DOM_IDS.HOME_FRAME_HOST), imageViewer: document.getElementById(DOM_IDS.IMAGE_VIEWER), eventCG: document.getElementById(DOM_IDS.EVENT_CG), charContainer: document.getElementById(DOM_IDS.CHAR_CONTAINER), statusWindow: document.getElementById(DOM_IDS.STATUS_WINDOW), menuButton: document.getElementById(DOM_IDS.MENU_BUTTON), dialogueBox: document.getElementById(DOM_IDS.DIALOGUE_BOX), charName: document.getElementById(DOM_IDS.CHAR_NAME), dialogueText: document.getElementById(DOM_IDS.DIALOGUE_TEXT), backButton: document.getElementById(DOM_IDS.BACK_BUTTON), screenVeil: document.getElementById(DOM_IDS.SCREEN_VEIL), scriptChoices: document.getElementById(DOM_IDS.SCRIPT_CHOICES), cgSingle: (SettingsManager.settings.characterMode !== 'multi') ? document.getElementById('vn-cg-main') : null, };
 
             this.createMenuModal();
@@ -5439,6 +6897,7 @@ window.VNCartridge = (function () {
                 e.stopPropagation();
                 this.toggleMenuModal(true);
             });
+            ViewMode.install(container, this.elements);   // 감상 모드 카메라 버튼 (확장 4.0.12)
 
             // 입력 버튼 코드
             this.createInputModal();
@@ -5656,7 +7115,7 @@ window.VNCartridge = (function () {
         onDragMove(e) { if (!this.dragInfo.element) return; const newLeft = e.clientX - this.dragInfo.offsetX; const newTop = e.clientY - this.dragInfo.offsetY; this.dragInfo.element.style.left = `${newLeft}px`; this.dragInfo.element.style.top = `${newTop}px`; this.dragInfo.element.style.right = 'auto'; this.dragInfo.element.style.bottom = 'auto'; this.dragInfo.element.style.transform = 'none'; },
         onDragEnd() { const draggedEl = this.dragInfo.element; if (!draggedEl) return; const newPos = { top: `${draggedEl.style.top}`, left: `${draggedEl.style.left}`, transform: 'none' }; if (draggedEl.id === DOM_IDS.DIALOGUE_BOX) SettingsManager.settings.dialogueBoxPos = newPos; else if (draggedEl.id === DOM_IDS.CHAR_CONTAINER) SettingsManager.settings.characterContainerPos = newPos; SettingsManager.save(); draggedEl.onpointermove = null; draggedEl.onpointerup = null; draggedEl.onpointercancel = null; try { draggedEl.releasePointerCapture?.(this.dragInfo.pointerId); } catch (error) { /* 무시 */ } this.dragInfo = {}; },
         showAll() { this.elements.container?.classList.add('visible'); },
-        hideAll() { this.toggleMenuModal(false); this.elements.container?.classList.remove('visible'); if (SettingsManager.settings.characterMode === 'multi') { this.clearAllMultiCharacters(); } else { this.updateSingleCharacter('off'); } },
+        hideAll() { ViewMode.exit(); this.toggleMenuModal(false); this.elements.container?.classList.remove('visible'); if (SettingsManager.settings.characterMode === 'multi') { this.clearAllMultiCharacters(); } else { this.updateSingleCharacter('off'); } },
         showBackButton() { if(this.elements.backButton) this.elements.backButton.style.display = 'block'; },
         hideBackButton() { if(this.elements.backButton) this.elements.backButton.style.display = 'none'; },
         parseCharacterInfoFromUrl(url) { if (!url || url.toLowerCase() === 'off') return null; const filename = url.substring(url.lastIndexOf('/') + 1).split('.')[0]; return { id: characterIdFromBaseName(filename), fullId: filename }; },
@@ -6159,6 +7618,7 @@ window.VNCartridge = (function () {
         toggleMenuModal(show) {
             const modal = this.elements.menuModal || document.getElementById(DOM_IDS.MENU_MODAL);
             if (!modal) return;
+            if (show) ViewMode.exit();
             if (show) {
                 syncRuntimeControls();
                 const activeSection = document.querySelector(`#${DOM_IDS.MENU_TABS} .vn-menu-tab.active`)?.dataset.section;
@@ -6492,6 +7952,7 @@ window.VNCartridge = (function () {
             const userMessage = held ? String(options.message || '').trim() : (textarea?.value.trim() || '');
             if (this.isSendingMessage) return false;
             if (!userMessage && !held) return false;
+            if (!options.academyBattleBypass && AcademyBattleBridge.intercept()) return false;
 
             // 입력에 모듈 명령이 있으면 보내지 않고 그 모듈을 연다.
             // 모듈이 일을 끝내고 commitChat 을 부를 때 비로소 나간다.
@@ -6506,7 +7967,7 @@ window.VNCartridge = (function () {
                     return false;
                 }
             }
-            const transmission = AiMessageContextQueue.compose(userMessage);
+            const transmission = options.academyBattleRaw ? { finalMessage: userMessage, items: [] } : AiMessageContextQueue.compose(userMessage);
             const message = transmission.finalMessage;
             const contextTitles = transmission.items.map(item => item.title);
             const recordTransmission = (status, error = '') => {
@@ -6530,12 +7991,15 @@ window.VNCartridge = (function () {
             try {
                 // 보내기 전에 기준점을 잡아 둔다. 그래야 이 글의 응답을 새 응답으로 알아본다
                 await ensureMessageBaseline();
+                const battleContextValid = () => !options.academyBattleSession || (isEngineActive && AcademyBattleBridge.session() === options.academyBattleSession && CartridgeRuntime.activeCartridge?.manifest?.id === options.academyBattleCartridge);
+                if (!battleContextValid()) return false;
                 // 먼저 비워서 전송 버튼이 꺼진 상태를 기록해 둔다. 그래야 글을 넣은 뒤 켜지는 버튼이 전송 버튼이다.
                 CrackComposer.setText(crackInput, '');
                 await wait(60);
                 const buttons = CrackComposer.nearbyButtons(crackInput);
                 const wasDisabled = new Map(buttons.map(button => [button, button.disabled]));
 
+                if (!battleContextValid()) return false;
                 CrackComposer.setText(crackInput, message);
                 await wait(120);
                 if (!CrackComposer.readText(crackInput).trim()) {
@@ -6547,9 +8011,11 @@ window.VNCartridge = (function () {
                     // 엉뚱한 버튼을 누르지 않는다. 글은 크랙 입력창에 남아 있으니 직접 보내면 된다.
                     return fail('Crack 채팅 전송 버튼을 찾을 수 없습니다.', '전송 버튼을 찾지 못했습니다. 크랙 입력창에 글을 넣어 두었으니 직접 전송해 주세요.');
                 }
+                if (!battleContextValid()) return false;
                 sendButton.click();
                 AiMessageContextQueue.consume(transmission.items.map(item => item.id));
                 recordTransmission('sent');
+                ReplyRetry.remember(getChatInfoFromUrl()?.id, message, options.replyRetry === true);   // 응답이 안 오면 다시 보낼 글 (확장 4.0.14)
                 this.toggleInputModal(false);
                 return true;
             } catch (error) {
@@ -7090,8 +8556,8 @@ window.VNCartridge = (function () {
         if (pausedResponse) {
             const response = pausedResponse;
             pausedResponse = null;
-            StageManager.start(SceneDirector.weave(response));   // 모아 둔 응답도 장면 조건을 본다
-        }
+            AcademyBattleBridge.play(response);   // 모아 둔 응답도 장면 조건을 본다
+        } else StageManager.resumeBattleReplyCompletion();
     }
 
     // 종료할 때 일시정지 흔적을 지운다 (종료 경로마다 부른다)
@@ -7205,6 +8671,7 @@ window.VNCartridge = (function () {
             this.lastArrivedAt = Date.now();
             this.generating = false;
             this.publish('arrived');
+            if (typeof ReplyRetry !== 'undefined') ReplyRetry.arrived();
         },
 
         publish(reason) {
@@ -7235,6 +8702,7 @@ async function adaptivePollingLoop() {
         // [상황 A] 버튼이 있음 -> 무조건 고속 모드 유지
         isHighSpeedMode = true;
         AiActivityMonitor.setGenerating(true);
+        ReplyRetry.generationStarted();
 
         // 혹시 "끄려고 예약해둔 타이머"가 있다면 취소 (다시 생성 시작했으므로)
         if (stopDelayTimer) {
@@ -7332,6 +8800,7 @@ function startUiObserver() {
             const chatInfo = getChatInfoFromUrl(); if (!chatInfo) return 'empty';
             const fetcher = new CrackMessageFetcher(chatInfo.id);
             const latestMessages = await fetcher.fetch(10);
+            if (getChatInfoFromUrl()?.id !== chatInfo.id) return 'skipped';
             if (latestMessages.length === 0) { if (lastMessageId === null) lastMessageId = ''; return 'empty'; }
             if (lastMessageId === null) { lastMessageId = latestMessages[latestMessages.length - 1].id; return 'empty'; }
             const lastSeenIndex = latestMessages.findIndex(msg => msg.id === lastMessageId);
@@ -7347,9 +8816,13 @@ function startUiObserver() {
             if (newMessages.length > 0) {
                 const assistantMessages = newMessages.filter(msg => msg.role === 'assistant' && msg.content && msg.content.trim() !== '');
                 if (assistantMessages.length > 0) {
+                    if (document.querySelector(UI_SELECTORS.GENERATING_BTN)) return 'skipped';
+                    for (const msg of assistantMessages) AcademyBattleBridge.capture(msg.content, msg.id, chatInfo.id);
                     const fullResponse = assistantMessages.map(m => m.content).join('\n\n');
                     if (isPaused) pausedResponse = pausedResponse ? `${pausedResponse}\n\n${fullResponse}` : fullResponse;
-                    else StageManager.start(SceneDirector.weave(fullResponse));   // 조건이 맞은 장면을 끼워 넣는다
+                    else AcademyBattleBridge.play(fullResponse);   // 조건이 맞은 장면을 끼워 넣는다
+                    // 응답 본문을 줄마다 갈라 모듈에 알린다. 무슨 글자로 무엇을 할지는 카트리지가 정한다 (확장 4.0.7)
+                    ReplyAnnouncer.announce(assistantMessages, chatInfo.id);
                     // 카트리지가 기다리고 있을 수 있다. 상태창 갱신과 별개로 도착 자체를 알린다.
                     AiActivityMonitor.noteArrival();
                     lastMessageId = newMessages[newMessages.length - 1].id;
@@ -7383,6 +8856,7 @@ function startUiObserver() {
     pollingTimer = null;
     if (uiObserver) { uiObserver.disconnect(); uiObserver = null; }
     lastMessageId = null; isChecking = false; settleChecks = null;
+    ReplyRetry.reset();
     AiActivityMonitor.setGenerating(false);
     StageManager.hide();
     UIManager.toggleLoadingIndicator(false);
@@ -7491,6 +8965,8 @@ function startUiObserver() {
 
             lastUrl = url; // 주소 업데이트
             // 카트리지 모듈에 새 채팅방을 알린다 (채팅방마다 따로 기억하는 카트리지를 위해)
+            try { ScreenEffects.restore(); }
+            catch (error) { console.warn('VN Engine: 화면 효과를 새 채팅방 것으로 바꾸지 못했습니다.', error); }
             try { CartridgeRuntime.announceSession(); }
             catch (error) { console.warn('VN Engine: 채팅방이 바뀐 것을 알리지 못했습니다.', error); }
 
