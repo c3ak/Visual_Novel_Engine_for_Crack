@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Visual Novel Engine V4
 // @namespace    http://tampermonkey.net/
-// @version      4.1
-// @description  Crack용 비주얼 노벨 UI의 로컬 확장 기반 버전입니다. 보호 카트리지(VNC2)와 압축 카트리지를 읽습니다. 원래 엔진과 같이 켜지 마세요.
+// @version      4.2
+// @description  Crack용 비주얼 노벨 UI의 로컬 확장 기반 버전입니다. 보호 카트리지(VNC2)와 압축 카트리지를 읽습니다. 큰 카트리지의 그림·소리는 메모리에 올리지 않고 저장된 파일에서 바로 씁니다. 원래 엔진과 같이 켜지 마세요.
 // @author       agetion(c3ak), local modifications
 // @match        *://crack.wrtn.ai/*
 // @connect      crack-api.wrtn.ai
@@ -684,6 +684,79 @@ window.VNCartridge = (function () {
             return files;
         },
 
+        // 파일(Blob)에서 바로 읽는다 (엔진 4.2). 끝의 목차만 읽고, 무압축 그림·소리는 읽지 않고 파일의 그 부분을 가리킨다.
+        // { files, ranges } — ranges 는 가리키기만 한 항목의 [시작, 끝] (저장소에 넣은 뒤 그 파일을 가리키게 바꿀 때 쓴다)
+        async readBlob(blob) {
+            const size = blob.size;
+            if (size < 22) throw new Error('ZIP 카트리지의 크기가 너무 작습니다.');
+            const tailStart = Math.max(0, size - 65557);
+            const tail = new Uint8Array(await blob.slice(tailStart, size).arrayBuffer());
+            const tailView = new DataView(tail.buffer);
+            let eocdOffset = -1;
+            for (let offset = tail.length - 22; offset >= 0; offset--) {
+                if (tailView.getUint32(offset, true) === 0x06054b50) { eocdOffset = offset; break; }
+            }
+            if (eocdOffset < 0) throw new Error('ZIP 중앙 디렉터리를 찾을 수 없습니다.');
+            const entryCount = tailView.getUint16(eocdOffset + 10, true);
+            const centralSize = tailView.getUint32(eocdOffset + 12, true);
+            const centralOffset = tailView.getUint32(eocdOffset + 16, true);
+            if (centralOffset + centralSize > size) throw new Error('ZIP 중앙 디렉터리가 손상되었습니다.');
+            const central = new Uint8Array(await blob.slice(centralOffset, centralOffset + centralSize).arrayBuffer());
+            const view = new DataView(central.buffer);
+
+            const decoder = new TextDecoder('utf-8');
+            const files = new Map();
+            const ranges = new Map();
+            let offset = 0;
+            for (let index = 0; index < entryCount; index++) {
+                if (offset + 46 > central.length || view.getUint32(offset, true) !== 0x02014b50) {
+                    throw new Error('ZIP 파일 항목이 손상되었습니다.');
+                }
+                const method = view.getUint16(offset + 10, true);
+                const expectedCrc = view.getUint32(offset + 16, true);
+                const compressedSize = view.getUint32(offset + 20, true);
+                const uncompressedSize = view.getUint32(offset + 24, true);
+                const nameLength = view.getUint16(offset + 28, true);
+                const extraLength = view.getUint16(offset + 30, true);
+                const commentLength = view.getUint16(offset + 32, true);
+                const localOffset = view.getUint32(offset + 42, true);
+                const nameEnd = offset + 46 + nameLength;
+                if (nameEnd > central.length) throw new Error('ZIP 파일명이 손상되었습니다.');
+                const path = this.normalizePath(decoder.decode(central.subarray(offset + 46, nameEnd)));
+                offset = nameEnd + extraLength + commentLength;
+
+                if (path.endsWith('/')) continue;
+                if (method !== 0 && method !== 8) throw new Error(`지원하지 않는 ZIP 압축 방식입니다: ${path}`);
+                if (method === 0 && compressedSize !== uncompressedSize) throw new Error(`ZIP 항목 크기가 일치하지 않습니다: ${path}`);
+                const local = localOffset + 30 <= size ? new Uint8Array(await blob.slice(localOffset, localOffset + 30).arrayBuffer()) : new Uint8Array(0);
+                const localView = new DataView(local.buffer);
+                if (local.length < 30 || localView.getUint32(0, true) !== 0x04034b50) {
+                    throw new Error(`ZIP 로컬 항목이 손상되었습니다: ${path}`);
+                }
+                const dataStart = localOffset + 30 + localView.getUint16(26, true) + localView.getUint16(28, true);
+                const dataEnd = dataStart + compressedSize;
+                if (dataEnd > size) throw new Error(`ZIP 항목 데이터가 손상되었습니다: ${path}`);
+                let data;
+                if (method === 0 && CartridgeProtect.PLAIN_PATTERN.test(path)) {
+                    // 무압축 그림·소리: 읽지 않고 가리키기만 한다 (CRC 확인은 하지 않는다 — 읽어야 하므로)
+                    data = blob.slice(dataStart, dataEnd, CartridgeRuntime.mimeTypeForPath(path));
+                    ranges.set(path, [dataStart, dataEnd]);
+                } else {
+                    data = new Uint8Array(await blob.slice(dataStart, dataEnd).arrayBuffer());
+                    if (method === 8) {
+                        try { data = await CartridgeProtect.inflateRaw(data); }
+                        catch (error) { throw new Error(`ZIP 항목 압축을 풀 수 없습니다: ${path}`); }
+                        if (data.length !== uncompressedSize) throw new Error(`ZIP 항목 크기가 일치하지 않습니다: ${path}`);
+                    }
+                    if (this.crc32(data) !== expectedCrc) throw new Error(`ZIP 항목 검증에 실패했습니다: ${path}`);
+                }
+                if (files.has(path)) throw new Error(`중복된 카트리지 파일입니다: ${path}`);
+                files.set(path, data);
+                await CartridgeLoading.unpacked(files.size, entryCount, dataEnd, size);
+            }
+            return { files, ranges };
+        },
+
         create(inputEntries) {
             const encoder = new TextEncoder();
             const entries = Array.from(inputEntries instanceof Map ? inputEntries.entries() : Object.entries(inputEntries));
@@ -778,6 +851,10 @@ window.VNCartridge = (function () {
     const CartridgeProtect = {
         MAGIC: [0x56, 0x4e, 0x43, 0x32],
         CONTAINER_VERSION: 1,
+        // 형식 2 (엔진 4.2): 그림·소리·영상 항목은 잠그지 않고 원래 바이트 그대로 둔다 (목차에 "e":0).
+        // 엔진이 그 부분을 메모리에 올리지 않고 저장된 파일에서 바로 잘라 쓰게 하려는 것이다. 코드·자료는 계속 잠근다.
+        CONTAINER_VERSION_PLAIN: 2,
+        PLAIN_PATTERN: /\.(png|jpe?g|webp|gif|avif|mp3|ogg|oga|opus|m4a|aac|wav|mp4|webm)$/i,
         HEADER_SIZE: 40,
         STORED_PATTERN: /\.(png|jpe?g|webp|gif|avif|mp3|ogg|oga|opus|m4a|aac|mp4|webm|woff2?|zip|vncartridge)$/i,
         SEED_MASK: 0xA7,
@@ -847,7 +924,7 @@ window.VNCartridge = (function () {
             if (!this.isProtected(bytes)) throw new Error('보호 카트리지(VNC2)가 아닙니다.');
             const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
             const containerVersion = bytes[4];
-            if (containerVersion !== this.CONTAINER_VERSION) {
+            if (containerVersion !== this.CONTAINER_VERSION && containerVersion !== this.CONTAINER_VERSION_PLAIN) {
                 throw new Error(`이 카트리지는 더 새 엔진이 필요합니다 (보호 형식 ${containerVersion}).`);
             }
             const generation = bytes[5];
@@ -878,14 +955,11 @@ window.VNCartridge = (function () {
                 const end = start + Number(entry.n);
                 if (!Number.isFinite(start) || end > bytes.length || end < start) throw new Error(`보호 카트리지 항목이 손상되었습니다: ${path}`);
                 let data;
-                try {
-                    data = new Uint8Array(await crypto.subtle.decrypt(
-                        { name: 'AES-GCM', iv: this.fromBase64(entry.iv), additionalData: encoder.encode(entry.p) },
-                        key, bytes.slice(start, end)
-                    ));
-                    if (entry.m === 8) data = await this.inflateRaw(data);
-                } catch (error) {
-                    throw new Error(`보호 카트리지 항목을 풀 수 없습니다: ${path}`);
+                if (entry.e === 0) {
+                    this.checkPlainEntry(entry, path, containerVersion);
+                    data = bytes.slice(start, end);
+                } else {
+                    data = await this.decryptEntry(key, entry, path, bytes.subarray(start, end), encoder);
                 }
                 if (data.length !== entry.s) throw new Error(`보호 카트리지 항목 크기가 맞지 않습니다: ${path}`);
                 if (files.has(path)) throw new Error(`중복된 카트리지 파일입니다: ${path}`);
@@ -893,6 +967,101 @@ window.VNCartridge = (function () {
                 await CartridgeLoading.unpacked(files.size, index.entries.length, end, bytes.length);
             }
             return files;
+        },
+
+        async decryptEntry(key, entry, path, encrypted, encoder = new TextEncoder()) {
+            try {
+                let data = new Uint8Array(await crypto.subtle.decrypt(
+                    { name: 'AES-GCM', iv: this.fromBase64(entry.iv), additionalData: encoder.encode(entry.p) },
+                    key, encrypted
+                ));
+                if (entry.m === 8) data = await this.inflateRaw(data);
+                return data;
+            } catch (error) {
+                throw new Error(`보호 카트리지 항목을 풀 수 없습니다: ${path}`);
+            }
+        },
+
+        // 잠그지 않은 항목은 형식 2 의 그림·소리뿐이다. 코드·자료가 잠기지 않은 채 들어 있으면 받지 않는다
+        checkPlainEntry(entry, path, containerVersion) {
+            if (containerVersion !== this.CONTAINER_VERSION_PLAIN || entry.m !== 0 || Number(entry.n) !== Number(entry.s) || !this.PLAIN_PATTERN.test(path)) {
+                throw new Error(`보호 카트리지 항목이 올바르지 않습니다: ${path}`);
+            }
+        },
+
+        // 파일(Blob)에서 바로 연다 (엔진 4.2). 머리와 목차만 먼저 읽고, 잠근 항목은 이어진 것끼리 묶어 읽어 푼다.
+        // 잠그지 않은 그림·소리(형식 2)는 읽지 않고 파일의 그 부분을 가리키는 Blob 으로 둔다 — 메모리에 올리지 않는다.
+        // { files, ranges } — ranges 는 가리키기만 한 항목의 [시작, 끝]
+        async openBlob(blob) {
+            const head = new Uint8Array(await blob.slice(0, this.HEADER_SIZE).arrayBuffer());
+            if (!this.isProtected(head)) throw new Error('보호 카트리지(VNC2)가 아닙니다.');
+            const containerVersion = head[4];
+            if (containerVersion !== this.CONTAINER_VERSION && containerVersion !== this.CONTAINER_VERSION_PLAIN) {
+                throw new Error(`이 카트리지는 더 새 엔진이 필요합니다 (보호 형식 ${containerVersion}).`);
+            }
+            const view = new DataView(head.buffer);
+            const generation = head[5];
+            const salt = head.slice(8, 24);
+            const indexIv = head.slice(24, 36);
+            const indexLength = view.getUint32(36, true);
+            const dataStart = this.HEADER_SIZE + indexLength;
+            if (dataStart > blob.size) throw new Error('보호 카트리지가 손상되었습니다.');
+            const key = await this.deriveKey(salt, generation, ['decrypt']);
+
+            let index;
+            try {
+                const encryptedIndex = await blob.slice(this.HEADER_SIZE, dataStart).arrayBuffer();
+                const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: indexIv, additionalData: head }, key, encryptedIndex);
+                index = JSON.parse(new TextDecoder('utf-8').decode(plain));
+            } catch (error) {
+                throw new Error('보호 카트리지를 열 수 없습니다. 파일이 손상되었거나 다른 엔진용입니다.');
+            }
+            if (!index || !Array.isArray(index.entries)) throw new Error('보호 카트리지 목차가 올바르지 않습니다.');
+
+            const items = index.entries.map(entry => {
+                const path = ZipStore.normalizePath(entry.p);
+                const start = dataStart + Number(entry.o);
+                const end = start + Number(entry.n);
+                if (!Number.isFinite(start) || !Number.isFinite(end) || end > blob.size || end < start) throw new Error(`보호 카트리지 항목이 손상되었습니다: ${path}`);
+                return { entry, path, start, end };
+            });
+            // 작은 파일을 하나씩 읽으면 휴대폰에서 느리다. 바로 뒤에 이어지는 잠근 항목들을 8MB 까지 한 번에 읽는다
+            const CHUNK = 8 * 1024 * 1024;
+            let chunk = null;
+            const readLocked = async position => {
+                const item = items[position];
+                if (!chunk || item.start < chunk.start || item.end > chunk.end) {
+                    let end = item.end;
+                    for (let next = position + 1; next < items.length; next++) {
+                        const other = items[next];
+                        if (other.entry.e === 0 || other.start !== end || other.end - item.start > CHUNK) break;
+                        end = other.end;
+                    }
+                    chunk = { start: item.start, end, bytes: new Uint8Array(await blob.slice(item.start, end).arrayBuffer()) };
+                }
+                return chunk.bytes.subarray(item.start - chunk.start, item.end - chunk.start);
+            };
+
+            const encoder = new TextEncoder();
+            const files = new Map();
+            const ranges = new Map();
+            for (let position = 0; position < items.length; position++) {
+                const { entry, path, start, end } = items[position];
+                let data;
+                if (entry.e === 0) {
+                    this.checkPlainEntry(entry, path, containerVersion);
+                    data = blob.slice(start, end, CartridgeRuntime.mimeTypeForPath(path));
+                    ranges.set(path, [start, end]);
+                } else {
+                    data = await this.decryptEntry(key, entry, path, await readLocked(position), encoder);
+                    if (data.length !== entry.s) throw new Error(`보호 카트리지 항목 크기가 맞지 않습니다: ${path}`);
+                }
+                if (files.has(path)) throw new Error(`중복된 카트리지 파일입니다: ${path}`);
+                files.set(path, data);
+                await CartridgeLoading.unpacked(files.size, items.length, end, blob.size);
+            }
+            chunk = null;
+            return { files, ranges };
         },
 
         // 스튜디오에서 보호해서 내보낼 때 쓴다. 주석 지우기는 하지 않는다 (Python 빌더만 한다).
@@ -1155,30 +1324,50 @@ window.VNCartridge = (function () {
     };
 
     const CartridgePackageReader = {
-        // 압축을 풀고 보호 카트리지를 여는 데 기다려야 해서 기다리는 함수다 (보호판 엔진).
+        // 파일(File·Blob)에서 바로 읽는다 (엔진 4.2). 통째로 읽지 않는다 — 목차와 코드·자료만 읽고,
+        // 그림·소리는 파일의 그 부분을 가리키는 Blob 으로 둔다. 큰 카트리지도 휴대폰에서 메모리가 모자라지 않게.
         // packageType 은 'zip' / 'protected' / 'legacy-json'. 'protected' 도 패키지라서 라이브러리에 그대로 저장된다.
-        async readArrayBuffer(input, fileName = '') {
-            const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-            const isZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
-            const isProtected = CartridgeProtect.isProtected(bytes);
+        // blob 은 읽은 파일, ranges 는 가리키기만 한 항목의 [시작, 끝] (저장소에 넣은 뒤 그 파일을 가리키게 바꿀 때 쓴다)
+        async readBlob(blob, fileName = '') {
+            const head = new Uint8Array(await blob.slice(0, CartridgeProtect.HEADER_SIZE).arrayBuffer());
+            const isZip = head.length >= 4 && head[0] === 0x50 && head[1] === 0x4b && head[2] === 0x03 && head[3] === 0x04;
+            const isProtected = CartridgeProtect.isProtected(head);
 
             if (!isZip && !isProtected) {
                 if (fileName.toLowerCase().endsWith(CARTRIDGE_EXTENSION)) {
                     throw new Error(`${CARTRIDGE_EXTENSION} 파일은 ZIP 패키지나 보호 카트리지여야 합니다.`);
                 }
+                const bytes = new Uint8Array(await blob.arrayBuffer());
                 const cartridge = CartridgeFormat.parse(new TextDecoder('utf-8').decode(bytes), fileName);
-                return { cartridge, files: new Map(), bytes, packageType: 'legacy-json' };
+                return { cartridge, files: new Map(), bytes, blob, ranges: new Map(), packageType: 'legacy-json' };
             }
 
-            const files = isProtected ? await CartridgeProtect.open(bytes) : await ZipStore.read(bytes);
+            const { files, ranges } = isProtected ? await CartridgeProtect.openBlob(blob) : await ZipStore.readBlob(blob);
+            const cartridge = await this.checkPackage(files, ranges);
+            return { cartridge, files, blob, ranges, packageType: isProtected ? 'protected' : 'zip' };
+        },
+
+        // 예전 방식(바이트를 받는다). 엔진 안에서는 readBlob 을 쓴다.
+        async readArrayBuffer(input, fileName = '') {
+            const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+            const result = await this.readBlob(new Blob([bytes]), fileName);
+            result.bytes = bytes;
+            return result;
+        },
+
+        // manifest 와 모듈이 적은 파일이 다 있는지 본다. 모듈 화면 그림은 바이트로 읽어 둔다(화면에 data: 주소로 넘긴다)
+        async checkPackage(files, ranges = new Map()) {
             const manifestBytes = files.get('manifest.json');
+            if (manifestBytes instanceof Blob) throw new Error('manifest.json 형식이 올바르지 않습니다.');
             if (!manifestBytes) throw new Error('카트리지 루트에 manifest.json이 필요합니다.');
             let manifest;
             try { manifest = JSON.parse(new TextDecoder('utf-8').decode(manifestBytes)); }
             catch (error) { throw new Error('manifest.json 형식이 올바르지 않습니다.'); }
 
             const cartridge = CartridgeFormat.fromPackageManifest(manifest);
+            const isText = path => !(files.get(path) instanceof Blob);
             Object.entries(cartridge.modules).forEach(([moduleId, moduleDefinition]) => {
+                if (moduleDefinition.entry && !isText(moduleDefinition.entry)) throw new Error(`모듈 파일이 글 파일이 아닙니다: ${moduleId} → ${moduleDefinition.entry}`);
                 if (moduleDefinition.entry && !files.has(moduleDefinition.entry)) {
                     throw new Error(`모듈 파일을 찾을 수 없습니다: ${moduleId} → ${moduleDefinition.entry}`);
                 }
@@ -1203,6 +1392,7 @@ window.VNCartridge = (function () {
                         if (!files.has(dataPath)) {
                             throw new Error(`모듈 데이터 파일을 찾을 수 없습니다: ${moduleId}.${dataName} → ${dataPath}`);
                         }
+                        if (!isText(dataPath)) throw new Error(`모듈 데이터는 글 파일이어야 합니다: ${moduleId}.${dataName} → ${dataPath}`);
                         if (dataPath.toLowerCase().endsWith('.json')) {
                             try { JSON.parse(new TextDecoder('utf-8').decode(files.get(dataPath))); }
                             catch (error) { throw new Error(`모듈 JSON 데이터 형식이 올바르지 않습니다: ${dataPath}`); }
@@ -1233,7 +1423,17 @@ window.VNCartridge = (function () {
                 if (!MODULE_IMAGE_PATTERN.test(coverUrl)) throw new Error(`표지는 이미지 파일이어야 합니다: coverUrl → ${coverUrl}`);
                 if (!files.has(coverUrl)) throw new Error(`표지 그림 파일을 찾을 수 없습니다: coverUrl → ${coverUrl}`);
             }
-            return { cartridge, files, bytes, packageType: isProtected ? 'protected' : 'zip' };
+            // 모듈 화면 그림은 화면을 열 때 data: 주소로 바로(기다리지 않고) 바꿔야 해서 지금 바이트로 읽어 둔다. 많지 않다
+            for (const moduleDefinition of Object.values(cartridge.modules)) {
+                if (!CartridgeFormat.isPlainObject(moduleDefinition.images)) continue;
+                for (const imagePath of Object.values(moduleDefinition.images)) {
+                    const value = files.get(imagePath);
+                    if (!(value instanceof Blob)) continue;
+                    files.set(imagePath, new Uint8Array(await value.arrayBuffer()));
+                    ranges.delete(imagePath);
+                }
+            }
+            return cartridge;
         }
     };
 
@@ -1255,14 +1455,16 @@ window.VNCartridge = (function () {
         },
 
         // cover 는 패키지 안 표지 그림(Blob). 서재 카드가 카트리지를 풀지 않고 바로 쓰도록 따로 둔다.
-        async put(cartridgeId, bytes, fileName, cover = null) {
+        // data 가 파일(Blob)이면 그대로 넣는다 (엔진 4.2 — 바이트로 바꿔 한 벌 더 만들지 않는다)
+        async put(cartridgeId, data, fileName, cover = null) {
+            const blob = data instanceof Blob ? data : new Blob([data], { type: 'application/vnd.vn-engine.cartridge+zip' });
             const database = await this.open();
             return new Promise((resolve, reject) => {
                 const transaction = database.transaction(this.storeName, 'readwrite');
                 transaction.objectStore(this.storeName).put({
                     id: cartridgeId,
                     fileName,
-                    blob: new Blob([bytes], { type: 'application/vnd.vn-engine.cartridge+zip' }),
+                    blob,
                     cover,
                     installedAt: new Date().toISOString()
                 });
@@ -1930,7 +2132,8 @@ window.VNCartridge = (function () {
                 png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
                 webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp', svg: 'image/svg+xml',
                 // 카트리지 안의 소리 파일 (BGM 규칙 · VNCartridge.playMusic)
-                mp3: 'audio/mpeg', ogg: 'audio/ogg', opus: 'audio/ogg', wav: 'audio/wav', m4a: 'audio/mp4', aac: 'audio/aac'
+                mp3: 'audio/mpeg', ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', wav: 'audio/wav', m4a: 'audio/mp4', aac: 'audio/aac',
+                mp4: 'video/mp4', webm: 'video/webm'
             }[extension] || 'application/octet-stream';
         },
 
@@ -2188,12 +2391,17 @@ window.VNCartridge = (function () {
             return fileName.replace(/\.[^.]+$/, '') || value;
         },
 
+        // 패키지 파일은 바이트(Uint8Array)이거나, 저장된 카트리지 파일의 그 부분을 가리키는 Blob 이다 (엔진 4.2 — 그림·소리)
+        packageFileSize(value) {
+            return value instanceof Blob ? value.size : (value ? value.length : 0);
+        },
+
         getAssetUrl(path) {
             if (this.objectUrls.has(path)) return this.objectUrls.get(path);
-            const bytes = this.packageFiles.get(path);
-            if (!bytes) return null;
+            const value = this.packageFiles.get(path);
+            if (!value) return null;
             try {
-                const url = URL.createObjectURL(new Blob([bytes], { type: this.mimeTypeForPath(path) }));
+                const url = URL.createObjectURL(value instanceof Blob ? value : new Blob([value], { type: this.mimeTypeForPath(path) }));
                 this.objectUrls.set(path, url);
                 return url;
             } catch (error) {
@@ -2487,6 +2695,10 @@ window.VNCartridge = (function () {
 
         getTextFile(path) {
             const bytes = this.packageFiles.get(path);
+            if (bytes instanceof Blob) {
+                console.warn(`VN Engine: 그림·소리 파일은 글로 읽을 수 없습니다 — ${path}`);
+                return null;
+            }
             return bytes ? new TextDecoder('utf-8').decode(bytes) : null;
         },
 
@@ -2512,6 +2724,11 @@ window.VNCartridge = (function () {
             if (this.dataUrls.has(path)) return this.dataUrls.get(path);
             const bytes = this.packageFiles.get(path);
             if (!bytes) return null;
+            if (bytes instanceof Blob) {
+                // 모듈 그림(images)은 넣을 때 바이트로 읽어 둔다. 그 밖의 그림은 화면 안으로 넘기지 않는다
+                console.warn(`VN Engine: 모듈 화면에 넘길 수 없는 그림입니다 (modules.*.images 에 적지 않음) — ${path}`);
+                return null;
+            }
             let binary = '';
             for (let offset = 0; offset < bytes.length; offset += 0x8000) {
                 binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000));
@@ -2532,7 +2749,7 @@ window.VNCartridge = (function () {
                     console.warn(`VN Engine: 모듈 그림을 찾을 수 없습니다 — ${moduleDefinition.id}.${imageName} → ${imagePath}`);
                     return;
                 }
-                totalBytes += this.packageFiles.get(imagePath).length;
+                totalBytes += this.packageFileSize(this.packageFiles.get(imagePath));
                 result[imageName] = url;
             });
             // 화면 문서에 통째로 들어가므로 너무 크면 여는 데 오래 걸린다
@@ -2916,9 +3133,30 @@ window.VNCartridge = (function () {
             }
         },
 
+        // 모듈 자료(dataFiles)를 화면 문서에 넣을 조각 (엔진 4.2).
+        // JSON 파일은 풀었다 다시 묶지 않고 원래 글 그대로 <script type="application/json"> 에 넣는다.
+        // 예전에는 JSON.parse → JSON.stringify → 바꾸기 세 번으로 큰 자료(조종석 모델·소리 등)를 여러 벌 복사해
+        // 휴대폰에서 메모리가 모자라 페이지가 다시 읽혔다. 화면 안에서 JSON.parse 한 결과는 예전 context.data 와 같다.
+        moduleDataBlocks(moduleDefinition) {
+            const names = [];
+            const blocks = [];
+            const dataFiles = moduleDefinition?.dataFiles;
+            if (!CartridgeFormat.isPlainObject(dataFiles)) return { names, html: '' };
+            Object.entries(dataFiles).forEach(([dataName, dataPath]) => {
+                const text = this.getTextFile(dataPath);
+                if (text === null) throw new Error(`카트리지 데이터 파일을 읽을 수 없습니다: ${dataPath}`);
+                const json = String(dataPath).toLowerCase().endsWith('.json') ? text : JSON.stringify(text);
+                // JSON 에서 < 는 문자열 안에만 나온다. \u003c 로 바꿔도 값은 같고, 안의 </script> 에 문서가 끊기지 않는다
+                blocks.push(`<script type="application/json" id="vn-cartridge-data-${names.length}">${json.replace(/</g, '\\u003c')}<\/script>`);
+                names.push(dataName);
+            });
+            return { names, html: blocks.join('') };
+        },
+
         createViewDocument(moduleDefinition) {
             const html = this.getTextFile(moduleDefinition.entry);
             if (!html) return '<p style="color:white">모듈 화면 파일을 읽을 수 없습니다.</p>';
+            const dataBlocks = this.moduleDataBlocks(moduleDefinition);
             const context = {
                 cartridge: this.activeCartridge ? {
                     id: this.activeCartridge.manifest.id,
@@ -2931,15 +3169,19 @@ window.VNCartridge = (function () {
                     version: moduleDefinition.version,
                     config: moduleDefinition.config || {}
                 },
-                data: this.getModuleData(moduleDefinition),
+                data: {},
                 images: this.getModuleImages(moduleDefinition),
                 runtime: this.getRuntimeContext(moduleDefinition)
             };
             const serialized = JSON.stringify(context)
-                .replace(/</g, '\\u003c')
-                .replace(/\u2028/g, '\\u2028')
-                .replace(/\u2029/g, '\\u2029');
-            const bootstrap = `<script>window.VNCartridgeContext=${serialized};<\/script>`
+                .replace(/[<\u2028\u2029]/g, character => character === '<' ? '\\u003c' : character === '\u2028' ? '\\u2028' : '\\u2029');
+            // 자료 조각을 읽어 context.data 에 넣고, 다 읽은 조각은 문서에서 뗀다 (큰 글을 계속 들고 있지 않게)
+            const readData = dataBlocks.names.length
+                ? `(function(c,n){for(var i=0;i<n.length;i++){var e=document.getElementById('vn-cartridge-data-'+i);if(!e)continue;`
+                    + `try{c.data[n[i]]=JSON.parse(e.textContent);}catch(x){console.error('VN Engine: 카트리지 데이터 형식이 올바르지 않습니다 — '+n[i],x);}`
+                    + `e.parentNode.removeChild(e);}})(window.VNCartridgeContext,${JSON.stringify(dataBlocks.names).replace(/</g, '\\u003c')});`
+                : '';
+            const bootstrap = `${dataBlocks.html}<script>window.VNCartridgeContext=${serialized};${readData}<\/script>`
                 + `<script>${CARTRIDGE_HELPER_SOURCE}<\/script>`;
             const styleTags = (Array.isArray(moduleDefinition.styles) ? moduleDefinition.styles : [])
                 .map(stylePath => `<style data-cartridge-source="${stylePath}">${this.getTextFile(stylePath) || ''}</style>`)
@@ -2948,15 +3190,12 @@ window.VNCartridge = (function () {
                 .map(scriptPath => `<script data-cartridge-source="${scriptPath}">${(this.getTextFile(scriptPath) || '').replace(/<\/script/gi, '<\\/script')}<\/script>`)
                 .join('');
             const headInjection = `${bootstrap}${styleTags}`;
-            let documentHtml = /<head(?:\s[^>]*)?>/i.test(html)
-                ? html.replace(/<head(?:\s[^>]*)?>/i, match => `${match}${headInjection}`)
-                : `${headInjection}${html}`;
-            if (scriptTags) {
-                documentHtml = /<\/body>/i.test(documentHtml)
-                    ? documentHtml.replace(/<\/body>/i, `${scriptTags}</body>`)
-                    : `${documentHtml}${scriptTags}`;
-            }
-            return documentHtml;
+            // 자리는 작은 화면 파일(html)에서만 찾고 한 번에 잇는다 — 큰 문서를 바꾸기로 여러 번 복사하지 않는다
+            const headMatch = /<head(?:\s[^>]*)?>/i.exec(html);
+            const headAt = headMatch ? headMatch.index + headMatch[0].length : 0;
+            const bodyMatch = scriptTags ? /<\/body>/i.exec(html.slice(headAt)) : null;
+            const bodyAt = bodyMatch ? headAt + bodyMatch.index : html.length;
+            return html.slice(0, headAt) + headInjection + html.slice(headAt, bodyAt) + scriptTags + html.slice(bodyAt);
         }
     };
     window.addEventListener('message', event => CartridgeRuntime.handleMessage(event));
@@ -4373,7 +4612,8 @@ const AcademyBattleBridge = {
 
         async addPackage(packageData, fileName) {
             const manifest = packageData.cartridge.manifest;
-            await CartridgePackageStore.put(manifest.id, packageData.bytes, fileName, this.extractCover(manifest.coverUrl, packageData.files));
+            await CartridgePackageStore.put(manifest.id, packageData.blob || packageData.bytes, fileName, this.extractCover(manifest.coverUrl, packageData.files));
+            await this.rebasePackage(packageData, manifest.id);
             this.forgetCover(manifest.id);
             const preset = this.addPreset(packageData.cartridge, packageData.cartridge.manifest.name, packageData.cartridge.manifest.coverUrl);
             preset.packageId = packageData.cartridge.manifest.id;
@@ -4402,7 +4642,24 @@ const AcademyBattleBridge = {
         extractCover(coverUrl, files) {
             if (!CartridgeFormat.isPackagePath(coverUrl) || !files) return null;
             const bytes = files.get(coverUrl);
-            return bytes ? new Blob([bytes], { type: CartridgeRuntime.mimeTypeForPath(coverUrl) }) : null;
+            if (!bytes) return null;
+            return bytes instanceof Blob ? bytes : new Blob([bytes], { type: CartridgeRuntime.mimeTypeForPath(coverUrl) });
+        },
+
+        // 넣은 뒤에는 그림·소리가 받은 파일 대신 저장소의 파일을 가리키게 한다 (엔진 4.2).
+        // 내려받은 카트리지는 메모리에 있는 파일이라, 계속 가리키면 그 큰 파일을 놓지 못한다.
+        async rebasePackage(packageData, packageId) {
+            if (!packageData?.ranges?.size || !packageData.files || !packageData.blob) return;
+            try {
+                const stored = await CartridgePackageStore.get(packageId);
+                if (!stored?.blob || stored.blob === packageData.blob || stored.blob.size !== packageData.blob.size) return;
+                packageData.ranges.forEach(([start, end], path) => {
+                    packageData.files.set(path, stored.blob.slice(start, end, CartridgeRuntime.mimeTypeForPath(path)));
+                });
+                packageData.blob = stored.blob;
+            } catch (error) {
+                console.warn('VN Engine: 저장한 카트리지 파일을 다시 가리키지 못했습니다', error);
+            }
         },
 
         forgetCover(packageId) {
@@ -4505,8 +4762,8 @@ const AcademyBattleBridge = {
         if (!preset.packageId) return { cartridge: this._getCartridgeForPreset(preset), files: new Map() };
         const storedPackage = await CartridgePackageStore.get(preset.packageId);
         if (!storedPackage?.blob) throw new Error('설치된 카트리지 패키지를 찾을 수 없습니다. 다시 가져와주세요.');
-        const buffer = await CartridgeLoading.readFile(storedPackage.blob);
-        return await CartridgePackageReader.readArrayBuffer(buffer, storedPackage.fileName || `${preset.packageId}${CARTRIDGE_EXTENSION}`);
+        // 통째로 읽지 않는다 (엔진 4.2) — 그림·소리는 저장소 파일의 그 부분을 가리킨다
+        return await CartridgePackageReader.readBlob(storedPackage.blob, storedPackage.fileName || `${preset.packageId}${CARTRIDGE_EXTENSION}`);
     },
 
     // UI에서 카트리지 클릭 시 호출 (수동 로드)
@@ -5169,8 +5426,10 @@ const AcademyBattleBridge = {
                     setImporting(true, file.name);
                     CartridgeLoading.begin(file.name, file.size);
                     try {
-                        const fileData = await CartridgeLoading.readFile(file, readFileAsArrayBuffer);
-                        const packageData = await CartridgePackageReader.readArrayBuffer(fileData, file.name);
+                        // 파일을 통째로 읽지 않는다 (엔진 4.2) — 목차와 코드·자료만 읽고, 그림·소리는 파일의 그 부분을 가리킨다
+                        const packageData = typeof file.slice === 'function'
+                            ? await CartridgePackageReader.readBlob(file, file.name)
+                            : await CartridgePackageReader.readArrayBuffer(await CartridgeLoading.readFile(file, readFileAsArrayBuffer), file.name);
                         const cartridge = packageData.cartridge;
                         const enabledModules = Object.entries(cartridge.modules)
                             .filter(([, definition]) => definition.enabled === true)
